@@ -1,0 +1,45 @@
+name: "ABCD Auto-Deploy on Push"
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+jobs:
+  auto-deploy:
+    name: "Resolve app & dispatch pipeline"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve app-id from ABCD API
+        id: resolve
+        env:
+          ABCD_API_URL: ${{ vars.ABCD_API_URL || 'https://abcd-api-dev.infobloxcloud.com' }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          RESPONSE=$(curl -sf "${ABCD_API_URL}/api/v1/apps/resolve?repository_url=${REPO_URL}" || echo '{}')
+          APP_ID=$(echo "${RESPONSE}" | jq -r '.app_id // empty')
+          if [ -z "${APP_ID}" ]; then
+            echo "::warning::No ABCD app found for ${REPO_URL} — skipping pipeline dispatch."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "app_id=${APP_ID}" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "Resolved app_id=${APP_ID} for ${REPO_URL}"
+
+      - name: Dispatch ABCD pipeline
+        if: steps.resolve.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh workflow run abcd-dev.yml \
+            --ref dev \
+            -f base-branch=dev \
+            -f environment=dev \
+            -f app-id=${{ steps.resolve.outputs.app_id }} \
+            -f deployment-id=${{ steps.resolve.outputs.app_id }} \
+            -f isDev=true \
+            -f isProd=false
+          echo "Dispatched abcd-dev.yml with app-id=${{ steps.resolve.outputs.app_id }}"
