@@ -1,0 +1,6 @@
+secrets.json
+*.local
+.env
+.env.local
+fullstack-1
+/tmp/

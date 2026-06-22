@@ -1,0 +1,188 @@
+{{define "content"}}
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand-block">
+      <div class="brand-mark">
+        <span class="brand-dot dot-green"></span>
+        <span class="brand-dot dot-cyan"></span>
+        <span class="brand-dot dot-yellow"></span>
+        <span class="brand-dot dot-coral"></span>
+        <span class="brand-dot dot-peri"></span>
+        <span class="brand-dot dot-teal"></span>
+      </div>
+      <div class="brand-title">IT AI Practice</div>
+      <div class="brand-sub">Tax Tools · FY 2024–25</div>
+    </div>
+    <nav class="side-nav">
+      <a class="nav-item active" href="#calculator">Calculator</a>
+      <a class="nav-item" href="#results">Results</a>
+      <a class="nav-item" href="#suggestions">Save more</a>
+      <a class="nav-item" href="#disclaimer">Disclaimer</a>
+    </nav>
+    <div class="side-footer">
+      <span class="beta-pill">Beta</span>
+      <span class="side-foot-text">Internal preview</span>
+    </div>
+  </aside>
+
+  <main class="main">
+    <section class="hero">
+      <div class="hero-stripe">
+        <span class="stripe-band band-green"></span>
+        <span class="stripe-band band-cyan"></span>
+        <span class="stripe-band band-yellow"></span>
+        <span class="stripe-band band-coral"></span>
+        <span class="stripe-band band-peri"></span>
+        <span class="stripe-band band-teal"></span>
+      </div>
+      <div class="hero-body">
+        <div class="hero-crumb">Tools / Personal Finance</div>
+        <h1 class="hero-h">Income Tax Calculator</h1>
+        <p class="hero-sub">Compare the Old vs New regime for FY 2024–25 (AY 2025–26) and see where you can still save tax.</p>
+      </div>
+    </section>
+
+    <section class="content" id="calculator">
+      <div class="grid">
+        <div class="card">
+          <h2 class="card-h">Your income</h2>
+          <p class="card-sub">All figures in INR per financial year.</p>
+
+          <form id="tax-form" class="form">
+            <div class="field">
+              <label for="gross">Gross annual income</label>
+              <input type="number" id="gross" name="gross" min="0" step="1000" placeholder="1200000" required />
+              <small>Total CTC including salary, bonus, perks.</small>
+            </div>
+
+            <div class="field-row">
+              <div class="field">
+                <label for="basicSalary">Basic salary (annual)</label>
+                <input type="number" id="basicSalary" name="basicSalary" min="0" step="1000" placeholder="500000" />
+              </div>
+              <div class="field">
+                <label for="ageBand">Age band</label>
+                <select id="ageBand" name="ageBand">
+                  <option value="below60">Below 60</option>
+                  <option value="senior">60 – 80 (Senior)</option>
+                  <option value="supersenior">Above 80 (Super senior)</option>
+                </select>
+              </div>
+            </div>
+
+            <h3 class="section-h">Deductions (used by Old Regime)</h3>
+
+            <div class="field-row">
+              <div class="field">
+                <label for="hraReceived">HRA received</label>
+                <input type="number" id="hraReceived" name="hraReceived" min="0" step="1000" placeholder="0" />
+              </div>
+              <div class="field">
+                <label for="rentPaid">Rent paid</label>
+                <input type="number" id="rentPaid" name="rentPaid" min="0" step="1000" placeholder="0" />
+              </div>
+            </div>
+
+            <div class="field-check">
+              <input type="checkbox" id="metro" name="metro" />
+              <label for="metro">I live in a metro city (Delhi / Mumbai / Kolkata / Chennai)</label>
+            </div>
+
+            <div class="field-row">
+              <div class="field">
+                <label for="sec80c">Section 80C investments</label>
+                <input type="number" id="sec80c" name="sec80c" min="0" step="1000" placeholder="0" />
+                <small>PPF, ELSS, EPF, life insurance, etc. Cap ₹1,50,000.</small>
+              </div>
+              <div class="field">
+                <label for="sec80d">Section 80D — health insurance</label>
+                <input type="number" id="sec80d" name="sec80d" min="0" step="1000" placeholder="0" />
+                <small>Self + family premium. Cap ₹25,000–₹1,00,000.</small>
+              </div>
+            </div>
+
+            <div class="field-row">
+              <div class="field">
+                <label for="sec80ccd1b">80CCD(1B) — NPS</label>
+                <input type="number" id="sec80ccd1b" name="sec80ccd1b" min="0" step="1000" placeholder="0" />
+                <small>Extra ₹50,000 over and above 80C.</small>
+              </div>
+              <div class="field">
+                <label for="homeLoanInt">Home loan interest (24b)</label>
+                <input type="number" id="homeLoanInt" name="homeLoanInt" min="0" step="1000" placeholder="0" />
+                <small>Self-occupied cap ₹2,00,000.</small>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="otherDed">Other deductions (80E, 80G, etc.)</label>
+              <input type="number" id="otherDed" name="otherDed" min="0" step="1000" placeholder="0" />
+            </div>
+
+            <div class="actions">
+              <button type="submit" class="btn-brand">Calculate tax</button>
+              <button type="reset" class="btn-ghost">Reset</button>
+            </div>
+            <p id="form-error" class="form-error hidden" role="alert"></p>
+          </form>
+        </div>
+
+        <aside class="side-card" id="results">
+          <h2 class="card-h">Results</h2>
+          <div id="result-empty" class="empty-state">
+            <div class="empty-mark"></div>
+            <p>Fill in your income on the left and hit <strong>Calculate tax</strong>. We'll show both regimes side by side and the regime that gives you a lower tax.</p>
+          </div>
+
+          <div id="result-body" class="result-body hidden">
+            <div class="reco-banner">
+              <span class="reco-tag" id="reco-tag">Recommended</span>
+              <div class="reco-title" id="reco-title"></div>
+              <div class="reco-sub" id="reco-sub"></div>
+            </div>
+
+            <div class="regime-grid">
+              <div class="regime regime-old" id="card-old">
+                <div class="regime-head">
+                  <h3>Old Regime</h3>
+                  <span class="regime-pill" id="pill-old"></span>
+                </div>
+                <dl class="regime-list">
+                  <div><dt>Total deductions</dt><dd id="old-deductions">—</dd></div>
+                  <div><dt>Taxable income</dt><dd id="old-taxable">—</dd></div>
+                  <div><dt>Tax + 4% cess</dt><dd id="old-tax">—</dd></div>
+                  <div class="row-strong"><dt>Take home</dt><dd id="old-take">—</dd></div>
+                </dl>
+              </div>
+              <div class="regime regime-new" id="card-new">
+                <div class="regime-head">
+                  <h3>New Regime</h3>
+                  <span class="regime-pill" id="pill-new"></span>
+                </div>
+                <dl class="regime-list">
+                  <div><dt>Total deductions</dt><dd id="new-deductions">—</dd></div>
+                  <div><dt>Taxable income</dt><dd id="new-taxable">—</dd></div>
+                  <div><dt>Tax + 4% cess</dt><dd id="new-tax">—</dd></div>
+                  <div class="row-strong"><dt>Take home</dt><dd id="new-take">—</dd></div>
+                </dl>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <section id="suggestions" class="suggestions-section hidden">
+        <h2 class="section-title">Where you can still save</h2>
+        <p class="section-sub">Personalised based on what you entered. Indicative tax saved is computed at the 30% slab.</p>
+        <div class="sugg-grid" id="sugg-grid"></div>
+      </section>
+
+      <section id="disclaimer" class="disclaimer">
+        <strong>Note —</strong> This calculator is for indicative planning only and uses the FY 2024–25 (AY 2025–26) slabs.
+        It does not handle every edge case (capital gains, surcharge over ₹50L, marginal relief, professional tax, etc.).
+        Always confirm with a qualified tax advisor before filing.
+      </section>
+    </section>
+  </main>
+</div>
+{{end}}
