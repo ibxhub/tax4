@@ -1,0 +1,312 @@
+name: "Infra — Backend"
+
+# Backend / ECS only — service.yml still expects has-frontend / has-backend; this workflow fixes them for backend-only runs.
+# Run from Actions, or via infra-provision.yml / orchestrator.
+#
+# Callers should pass github-repository-name: {base}-dev (dev) or {base} (prod). See infra-provision.yml.
+# Leave blank on workflow_dispatch to resolve from repo + environment (same as Infra — Frontend).
+#
+# Cross-repo: ibxhub/ABCD-Terraform-Deployment must allow this caller (Settings → Actions → General → Access).
+# If Terraform reports "No configuration files", fix checkout in ABCD service.yml (Terraform repo, not app repo).
+# https://docs.github.com/actions/using-workflows/reusing-workflows#access-to-reusable-workflows
+#
+# Secrets Manager: stack analyze sets secrets-manager-required from repo (.env.example, code).
+# When true, ABCD creates SM unless existing-secrets-manager-arn / EXISTING_SECRETS_MANAGER_ARN is set.
+# When false, pass create_secrets_manager=false so Terraform skips SM.
+# container-secret-keys: comma-separated env var names from .env.example (not OpenAI Terraform defaults).
+# After Terraform, seed-secrets-manager adds those keys with empty values when missing.
+
+permissions:
+  id-token: write
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      app-type:
+        description: "Stack label (e.g. go-server-ecs, react)"
+        required: true
+        type: string
+        default: react
+      environment:
+        required: true
+        type: string
+        default: dev
+      github-repository-name:
+        description: "Terraform project-name (e.g. my-app-dev or my-app for prod). Leave empty to resolve from repo + environment."
+        required: false
+        type: string
+        default: ""
+      port:
+        required: false
+        type: string
+        default: "8074"
+      health-check-path:
+        required: false
+        type: string
+        default: "/ping"
+      existing-secrets-manager-arn:
+        description: "Pre-created Secrets Manager ARN (overrides EXISTING_SECRETS_MANAGER_ARN variable)"
+        required: false
+        type: string
+        default: ""
+      secrets-manager-required:
+        description: "From stack analyze — provision Secrets Manager when repo has secret signals"
+        required: false
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "false"
+      container-secret-keys:
+        description: "Comma-separated SM JSON keys from repo (.env.example)"
+        required: false
+        type: string
+        default: ""
+
+  workflow_call:
+    inputs:
+      app-type:
+        required: true
+        type: string
+
+      environment:
+        required: true
+        type: string
+        default: dev
+
+      github-repository-name:
+        description: "Terraform project-name (e.g. my-app-dev or my-app for prod). Empty = resolve from repo + environment."
+        required: false
+        type: string
+        default: ""
+
+      port:
+        description: "Application port (same as aws-deployment-startergy analyze → port)"
+        required: false
+        type: string
+        default: "8074"
+
+      health-check-path:
+        description: "Health check path (same as aws-deployment-startergy analyze → health_check_path)"
+        required: false
+        type: string
+        default: "/ping"
+
+      existing-secrets-manager-arn:
+        description: "Pre-created Secrets Manager ARN (overrides EXISTING_SECRETS_MANAGER_ARN variable)"
+        required: false
+        type: string
+        default: ""
+
+      secrets-manager-required:
+        description: "From stack analyze — provision Secrets Manager when repo has secret signals"
+        required: false
+        type: string
+        default: "false"
+
+      container-secret-keys:
+        description: "Comma-separated SM JSON keys from repo (.env.example); empty = no OpenAI defaults"
+        required: false
+        type: string
+        default: ""
+
+    outputs:
+      backend_acm_certificate_arn:
+        value: ${{ jobs.validate-backend-outputs.outputs.backend_acm_certificate_arn }}
+      backend_api_public_url:
+        value: ${{ jobs.validate-backend-outputs.outputs.backend_api_public_url }}
+      backend_api_subdomain:
+        value: ${{ jobs.validate-backend-outputs.outputs.backend_api_subdomain }}
+      backend_container_image_default:
+        value: ${{ jobs.validate-backend-outputs.outputs.backend_container_image_default }}
+      backend_ecr_repository_url:
+        value: ${{ jobs.validate-backend-outputs.outputs.backend_ecr_repository_url }}
+      backend_ecs_cluster_name:
+        value: ${{ jobs.validate-backend-outputs.outputs.backend_ecs_cluster_name }}
+      backend_ecs_service_name:
+        value: ${{ jobs.validate-backend-outputs.outputs.backend_ecs_service_name }}
+      backend_route53_alb_alias_fqdn:
+        value: ${{ jobs.validate-backend-outputs.outputs.backend_route53_alb_alias_fqdn }}
+      backend_alb_dns_name:
+        value: ${{ jobs.validate-backend-outputs.outputs.backend_alb_dns_name }}
+      backend_secrets_manager_secret_arn:
+        value: ${{ jobs.validate-backend-outputs.outputs.backend_secrets_manager_secret_arn }}
+      backend_suggested_remote_state_key:
+        value: ${{ jobs.validate-backend-outputs.outputs.backend_suggested_remote_state_key }}
+
+jobs:
+  resolve-stack-signals:
+    name: Resolve port and health from repo
+    runs-on: ubuntu-latest
+    outputs:
+      port: ${{ steps.detect.outputs.port }}
+      health_check_path: ${{ steps.detect.outputs.health_check_path }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Detect port and health (repo wins over workflow inputs)
+        id: detect
+        env:
+          INPUT_PORT: ${{ inputs.port }}
+          INPUT_HEALTH: ${{ inputs['health-check-path'] }}
+          INPUT_OVERRIDE: "false"
+        run: bash .github/scripts/detect-stack.sh
+
+  resolve-project-name:
+    name: Normalize project name
+    runs-on: ubuntu-latest
+    outputs:
+      project_name: ${{ steps.project_name.outputs.project_name }}
+    steps:
+      - id: project_name
+        env:
+          RAW_NAME: ${{ inputs['github-repository-name'] || github.event.repository.name }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          GITHUB_REPO_NAME_INPUT: ${{ inputs['github-repository-name'] }}
+        run: |
+          set -euo pipefail
+          BASE="${RAW_NAME//_/-}"
+          if [ -z "${BASE}" ]; then
+            echo "::error::project name is empty after normalization" >&2
+            exit 1
+          fi
+          case "${ENVIRONMENT}" in
+            prod|production)
+              case "${BASE}" in
+                *-prod) BASE="${BASE%-prod}" ;;
+              esac
+              ;;
+          esac
+          if [ -z "${GITHUB_REPO_NAME_INPUT}" ]; then
+            case "${ENVIRONMENT}" in
+              prod|production)
+                ;;
+              dev|development|*)
+                case "${BASE}" in
+                  *-dev) ;;
+                  *) BASE="${BASE}-dev" ;;
+                esac
+                ;;
+            esac
+          fi
+          echo "project_name=${BASE}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Backend infra inputs"
+            echo ""
+            echo "| Input | Value |"
+            echo "|-------|-------|"
+            echo "| environment | \`${ENVIRONMENT}\` |"
+            echo "| project-name (→ ABCD) | \`${BASE}\` |"
+            echo "| secrets-manager | \`${{ inputs['secrets-manager-required'] }}\` |"
+            echo "| container-secret-keys | \`${{ inputs['container-secret-keys'] || '—' }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  provision-backend:
+    name: Provision backend infrastructure
+    needs: [resolve-project-name, resolve-stack-signals]
+    uses: ibxhub/ABCD-Terraform-Deployment/.github/workflows/service.yml@dev-service
+    with:
+      app-type: ${{ inputs['app-type'] }}
+      environment: ${{ inputs.environment }}
+      project-name: ${{ needs.resolve-project-name.outputs.project_name }}
+      # service.yml workflow_call requires these strings; backend-only path (not exposed as inputs here).
+      has-frontend: "false"
+      has-backend: "true"
+      port: ${{ needs.resolve-stack-signals.outputs.port }}
+      health-check-path: ${{ needs.resolve-stack-signals.outputs.health_check_path }}
+      existing_secrets_manager_arn: ${{ inputs['existing-secrets-manager-arn'] || vars.EXISTING_SECRETS_MANAGER_ARN || '' }}
+      create_secrets_manager: ${{ inputs['secrets-manager-required'] == 'true' }}
+      container_secret_keys: ${{ inputs['container-secret-keys'] }}
+    secrets:
+      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+      GH_PAT: ${{ secrets.GH_PAT }}
+
+  seed-secrets-manager:
+    name: Seed Secrets Manager placeholders
+    needs: [provision-backend]
+    if: >-
+      needs.provision-backend.result == 'success' &&
+      inputs['secrets-manager-required'] == 'true' &&
+      inputs['container-secret-keys'] != '' &&
+      needs.provision-backend.outputs.secrets_manager_secret_arn != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (seed script)
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/scripts/seed-secrets-manager-placeholder.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-west-1' }}
+
+      - name: Write empty placeholder values for detected keys
+        env:
+          SECRET_ARN: ${{ needs.provision-backend.outputs.secrets_manager_secret_arn }}
+          CONTAINER_SECRET_KEYS: ${{ inputs['container-secret-keys'] }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/seed-secrets-manager-placeholder.sh
+          .github/scripts/seed-secrets-manager-placeholder.sh
+
+  validate-backend-outputs:
+    name: Validate backend Terraform outputs
+    needs: [resolve-project-name, resolve-stack-signals, provision-backend, seed-secrets-manager]
+    if: >-
+      always() &&
+      needs.provision-backend.result == 'success' &&
+      (needs.seed-secrets-manager.result == 'success' || needs.seed-secrets-manager.result == 'skipped')
+    runs-on: ubuntu-latest
+    outputs:
+      backend_acm_certificate_arn: ${{ steps.pass.outputs.backend_acm_certificate_arn }}
+      backend_api_public_url: ${{ steps.pass.outputs.backend_api_public_url }}
+      backend_api_subdomain: ${{ steps.pass.outputs.backend_api_subdomain }}
+      backend_container_image_default: ${{ steps.pass.outputs.backend_container_image_default }}
+      backend_ecr_repository_url: ${{ steps.pass.outputs.backend_ecr_repository_url }}
+      backend_ecs_cluster_name: ${{ steps.pass.outputs.backend_ecs_cluster_name }}
+      backend_ecs_service_name: ${{ steps.pass.outputs.backend_ecs_service_name }}
+      backend_route53_alb_alias_fqdn: ${{ steps.pass.outputs.backend_route53_alb_alias_fqdn }}
+      backend_alb_dns_name: ${{ steps.pass.outputs.backend_alb_dns_name }}
+      backend_secrets_manager_secret_arn: ${{ steps.pass.outputs.backend_secrets_manager_secret_arn }}
+      backend_suggested_remote_state_key: ${{ steps.pass.outputs.backend_suggested_remote_state_key }}
+    steps:
+      - name: Checkout (validation script)
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/scripts/validate-backend-infra-outputs.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Require non-empty, environment-scoped outputs
+        id: pass
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          BACKEND_ECR_REPOSITORY_URL: ${{ needs.provision-backend.outputs.ecr_repository_url }}
+          BACKEND_ECS_CLUSTER_NAME: ${{ needs.provision-backend.outputs.ecs_cluster_name }}
+          BACKEND_ECS_SERVICE_NAME: ${{ needs.provision-backend.outputs.ecs_service_name }}
+          BACKEND_API_PUBLIC_URL: ${{ needs.provision-backend.outputs.api_public_url }}
+          BACKEND_ROUTE53_ALB_ALIAS_FQDN: ${{ needs.provision-backend.outputs.route53_alb_alias_fqdn }}
+          BACKEND_ALB_DNS_NAME: ${{ needs.provision-backend.outputs.alb_dns_name }}
+          BACKEND_API_SUBDOMAIN: ${{ needs.provision-backend.outputs.api_subdomain }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/validate-backend-infra-outputs.sh
+          echo "backend_acm_certificate_arn=${{ needs.provision-backend.outputs.acm_certificate_arn }}" >> "$GITHUB_OUTPUT"
+          echo "backend_api_public_url=${BACKEND_API_PUBLIC_URL}" >> "$GITHUB_OUTPUT"
+          echo "backend_api_subdomain=${BACKEND_API_SUBDOMAIN}" >> "$GITHUB_OUTPUT"
+          echo "backend_container_image_default=${{ needs.provision-backend.outputs.container_image_default }}" >> "$GITHUB_OUTPUT"
+          echo "backend_ecr_repository_url=${BACKEND_ECR_REPOSITORY_URL}" >> "$GITHUB_OUTPUT"
+          echo "backend_ecs_cluster_name=${BACKEND_ECS_CLUSTER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "backend_ecs_service_name=${BACKEND_ECS_SERVICE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "backend_route53_alb_alias_fqdn=${BACKEND_ROUTE53_ALB_ALIAS_FQDN}" >> "$GITHUB_OUTPUT"
+          echo "backend_alb_dns_name=${BACKEND_ALB_DNS_NAME}" >> "$GITHUB_OUTPUT"
+          echo "backend_secrets_manager_secret_arn=${{ needs.provision-backend.outputs.secrets_manager_secret_arn }}" >> "$GITHUB_OUTPUT"
+          echo "backend_suggested_remote_state_key=${{ needs.provision-backend.outputs.suggested_remote_state_key }}" >> "$GITHUB_OUTPUT"

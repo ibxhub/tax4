@@ -1,0 +1,378 @@
+name: "🚀 Pipeline Orchestrator"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Master pipeline that calls every sub-workflow in the right order.
+#
+# Job graph:
+#
+#  detect-frontend ──┐
+#                    ├─► jwt-redirect (if frontend found)
+#  create-branch ────┘         │
+#                              ▼
+#                         auth-audit
+#                              │
+#                         health-check
+#                              │
+#                          sonar-scan  (uses temp branch from create-branch)
+#                              │
+#                      (Copilot pushes fixes)
+#                              │
+#              apply-sonar-fixes.yml fires automatically
+#              via: on: push: branches: ["temp-scan-*"]
+#
+# Required secrets (passed through to sub-workflows via secrets: inherit)
+#   GITHUB_TOKEN, CONFIG_API_KEY
+#   SONAR_TOKEN, SONAR_HOST_URL (for sonar-scan)
+#   AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET (for SharePoint)
+#
+# Required repository variables
+#   SONAR_PROJECT_KEY, SHAREPOINT_SITE_ID, SHAREPOINT_DRIVE_ID, SHAREPOINT_FOLDER
+# ──────────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_dispatch:
+    inputs:
+      base-branch:
+        description: "Base branch — temp branch is cut from here; JWT redirect targets this branch"
+        required: true
+        type: string
+        default: main
+      input-destination:
+        description: "Comma-separated branches to apply Sonar fixes to (e.g. main,develop,release/v1)"
+        required: true
+        type: string
+      config-api-url:
+        description: "API URL returning { auth_endpoint, jwt_signature } — required by jwt-redirect and auth-audit"
+        required: true
+        type: string
+      domain:
+        description: "Return domain after authentication (e.g. test.com) — used by jwt-redirect"
+        required: false
+        type: string
+        default: "test.com"
+      server-urls:
+        description: "Comma-separated server base URLs to probe for health and auth gaps (optional)"
+        required: false
+        type: string
+      jwt-storage-key:
+        description: "localStorage key for the JWT token"
+        required: false
+        type: string
+        default: "jwt_token"
+      expiry-buffer-seconds:
+        description: "Seconds before JWT expiry to trigger re-authentication"
+        required: false
+        type: string
+        default: "30"
+
+  # Called via uses: owner/repo/.github/workflows/orchestrator.yml@ref
+  workflow_call:
+    inputs:
+      base-branch:
+        description: "Base branch — temp branch is cut from here; JWT redirect targets this branch"
+        required: true
+        type: string
+        default: main
+      input-destination:
+        description: "Comma-separated branches to apply Sonar fixes to (e.g. main,develop,release/v1)"
+        required: true
+        type: string
+      config-api-url:
+        description: "API URL returning { auth_endpoint, jwt_signature } — required by jwt-redirect and auth-audit"
+        required: true
+        type: string
+      domain:
+        description: "Return domain after authentication (e.g. test.com) — used by jwt-redirect"
+        required: false
+        type: string
+        default: "test.com"
+      server-urls:
+        description: "Comma-separated server base URLs to probe for health and auth gaps (optional)"
+        required: false
+        type: string
+      jwt-storage-key:
+        description: "localStorage key for the JWT token"
+        required: false
+        type: string
+        default: "jwt_token"
+      expiry-buffer-seconds:
+        description: "Seconds before JWT expiry to trigger re-authentication"
+        required: false
+        type: string
+        default: "30"
+
+permissions:
+  contents: write
+  issues:   write
+
+jobs:
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Step 1a — create the temp scan branch (runs in parallel with detect)
+  # ────────────────────────────────────────────────────────────────────────────
+  create-branch:
+    name: "1 · Create Temp Branch"
+    uses: ./.github/workflows/create-temp-branch.yml
+    with:
+      base-branch: ${{ inputs.base-branch }}
+    secrets: inherit
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Step 1b — detect whether the repo has a frontend (runs in parallel)
+  # ────────────────────────────────────────────────────────────────────────────
+  detect-frontend:
+    name: "1 · Detect Frontend"
+    runs-on: ubuntu-latest
+    outputs:
+      has_frontend: ${{ steps.detect.outputs.has_frontend }}
+      frontend_tech: ${{ steps.detect.outputs.frontend_tech }}
+
+    steps:
+      - name: Checkout base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base-branch }}
+          fetch-depth: 1
+
+      - name: Detect frontend stack
+        id: detect
+        run: |
+          set -euo pipefail
+          TECH="none"
+          HAS_FE="false"
+
+          if [ -f "angular.json" ]; then
+            TECH="angular"; HAS_FE="true"
+          elif [ -f "next.config.js" ] || [ -f "next.config.ts" ]; then
+            TECH="nextjs"; HAS_FE="true"
+          elif [ -f "package.json" ]; then
+            if grep -qiE '"vue"' package.json 2>/dev/null; then
+              TECH="vue"; HAS_FE="true"
+            elif grep -qiE '"react"' package.json 2>/dev/null; then
+              TECH="react"; HAS_FE="true"
+            elif grep -qiE '"svelte"|"solid-js"|"preact"' package.json 2>/dev/null; then
+              TECH="vanilla-js"; HAS_FE="true"
+            elif grep -qiE '"webpack"|"vite"|"parcel"|"esbuild"' package.json 2>/dev/null; then
+              TECH="vanilla-js"; HAS_FE="true"
+            fi
+          fi
+
+          # Fallback: look for HTML/JSX/Vue source files
+          if [ "$HAS_FE" = "false" ]; then
+            HTML=$(find . -maxdepth 5 -name "*.html" \
+              -not -path "*/node_modules/*" -not -path "*/.git/*" | wc -l | tr -d ' ')
+            JSX=$(find . -maxdepth 5 \( -name "*.jsx" -o -name "*.tsx" -o -name "*.vue" \) \
+              -not -path "*/node_modules/*" -not -path "*/.git/*" | wc -l | tr -d ' ')
+            if [ "$HTML" -gt 0 ] || [ "$JSX" -gt 0 ]; then
+              TECH="vanilla-js"; HAS_FE="true"
+            fi
+          fi
+
+          echo "has_frontend=$HAS_FE" >> "$GITHUB_OUTPUT"
+          echo "frontend_tech=$TECH"  >> "$GITHUB_OUTPUT"
+          echo "Result → has_frontend=${HAS_FE}, tech=${TECH}"
+
+      - name: Step summary
+        run: |
+          {
+            echo "## Frontend Detection"
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Has Frontend | ${{ steps.detect.outputs.has_frontend }} |"
+            echo "| Tech         | ${{ steps.detect.outputs.frontend_tech }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Step 2 — JWT redirect (only when frontend detected)
+  #           runs in parallel with waiting for create-branch
+  # ────────────────────────────────────────────────────────────────────────────
+  jwt-redirect:
+    name: "2 · JWT Redirect Flow"
+    needs: detect-frontend
+    if: ${{ needs.detect-frontend.outputs.has_frontend == 'true' }}
+    uses: ./.github/workflows/jwt-redirect-impl.yml
+    with:
+      base-branch:            ${{ inputs.base-branch }}
+      config-api-url:         ${{ inputs.config-api-url }}
+      domain:                 ${{ inputs.domain || 'test.com' }}
+      jwt-storage-key:        ${{ inputs.jwt-storage-key || 'jwt_token' }}
+      expiry-buffer-seconds:  ${{ inputs.expiry-buffer-seconds || '30' }}
+      frontend-tech:          ${{ needs.detect-frontend.outputs.frontend_tech }}
+    secrets: inherit
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Step 3 sync point — waits for BOTH create-branch and jwt-redirect (if run)
+  # Step 4 — Auth audit
+  # ────────────────────────────────────────────────────────────────────────────
+  auth-audit:
+    name: "4 · Auth Audit"
+    needs: [create-branch, jwt-redirect]
+    if: |
+      ${{ always() &&
+          needs.create-branch.result == 'success' &&
+          (needs.jwt-redirect.result == 'success' || needs.jwt-redirect.result == 'skipped') }}
+    uses: ./.github/workflows/auth-audit.yml
+    with:
+      config-api-url: ${{ inputs.config-api-url }}
+      server-url:     ${{ inputs.server-urls }}
+    secrets: inherit
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Step 5 — Health check
+  # ────────────────────────────────────────────────────────────────────────────
+  health-check:
+    name: "5 · Health Check"
+    needs: auth-audit
+    if: ${{ always() && needs.auth-audit.result == 'success' }}
+    uses: ./.github/workflows/health-check.yml
+    with:
+      server-urls: ${{ inputs.server-urls }}
+    secrets: inherit
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Step 6 — SonarQube scan (uses the temp branch created in step 1)
+  # ────────────────────────────────────────────────────────────────────────────
+  sonar-scan:
+    name: "6 · Sonar Scan"
+    needs: [health-check, create-branch]
+    if: |
+      ${{ always() &&
+          needs.create-branch.result == 'success' &&
+          needs.health-check.result == 'success' }}
+    uses: ./.github/workflows/sonar-scan.yml
+    with:
+      temp-branch:       ${{ needs.create-branch.outputs.temp_branch }}
+      input-destination: ${{ inputs.input-destination }}
+    secrets: inherit
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Step 7 — Sonar fix
+  # apply-sonar-fixes.yml is event-driven (on: push: branches: ["temp-scan-*"])
+  # It fires automatically the moment Copilot pushes fixes to the temp branch.
+  # This job outputs the monitoring details and waits for the apply run to appear.
+  # ────────────────────────────────────────────────────────────────────────────
+  sonar-fix:
+    name: "7 · Sonar Fix (monitor)"
+    needs: [sonar-scan, create-branch]
+    if: ${{ always() && needs.sonar-scan.result == 'success' }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TEMP_BRANCH: ${{ needs.create-branch.outputs.temp_branch }}
+    steps:
+      - name: Wait for Copilot push and monitor apply workflow
+        run: |
+          set -euo pipefail
+          echo "Sonar scan complete. Copilot issue has been created."
+          echo "Monitoring for apply-sonar-fixes.yml run triggered by a push to: ${TEMP_BRANCH}"
+          echo ""
+
+          # Poll up to 30 minutes for apply-sonar-fixes.yml to be triggered
+          MAX_WAIT=1800   # 30 minutes
+          INTERVAL=30
+          ELAPSED=0
+          APPLY_RUN_ID=""
+
+          while [ $ELAPSED -lt $MAX_WAIT ]; do
+            APPLY_RUN_ID=$(gh api \
+              "repos/${{ github.repository }}/actions/workflows/apply-sonar-fixes.yml/runs?branch=${TEMP_BRANCH}&per_page=5" \
+              --jq '.workflow_runs[] | select(.status != "completed") | .id' \
+              2>/dev/null | head -1 || true)
+
+            # Also check recently completed runs triggered after this orchestrator run started
+            if [ -z "$APPLY_RUN_ID" ]; then
+              APPLY_RUN_ID=$(gh api \
+                "repos/${{ github.repository }}/actions/workflows/apply-sonar-fixes.yml/runs?branch=${TEMP_BRANCH}&per_page=5" \
+                --jq '.workflow_runs[0].id' \
+                2>/dev/null | head -1 || true)
+            fi
+
+            if [ -n "$APPLY_RUN_ID" ] && [ "$APPLY_RUN_ID" != "null" ]; then
+              echo "apply-sonar-fixes run detected: #${APPLY_RUN_ID}"
+              break
+            fi
+
+            echo "Waiting for Copilot to push... (${ELAPSED}s elapsed)"
+            sleep $INTERVAL
+            ELAPSED=$(( ELAPSED + INTERVAL ))
+          done
+
+          if [ -z "$APPLY_RUN_ID" ] || [ "$APPLY_RUN_ID" = "null" ]; then
+            echo "::warning::apply-sonar-fixes.yml was not triggered within 30 minutes."
+            echo "Copilot may still be working — check Actions → apply-sonar-fixes.yml manually."
+            exit 0
+          fi
+
+          # Wait for the apply run to complete
+          echo "Waiting for apply-sonar-fixes run #${APPLY_RUN_ID} to complete..."
+          gh run watch "${APPLY_RUN_ID}" --exit-status || {
+            echo "::warning::apply-sonar-fixes run #${APPLY_RUN_ID} did not complete successfully."
+          }
+
+          CONCLUSION=$(gh run view "${APPLY_RUN_ID}" --json conclusion --jq '.conclusion' 2>/dev/null || echo "unknown")
+          echo "apply-sonar-fixes result: ${CONCLUSION}"
+          echo "apply_run_id=${APPLY_RUN_ID}"   >> "$GITHUB_ENV"
+          echo "apply_conclusion=${CONCLUSION}" >> "$GITHUB_ENV"
+
+      - name: Step summary
+        if: always()
+        run: |
+          {
+            echo "## Step 7 · apply-sonar-fixes"
+            echo ""
+            if [ -n "${apply_run_id:-}" ]; then
+              echo "| Field | Value |"
+              echo "|-------|-------|"
+              echo "| Run ID | [#${apply_run_id}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${apply_run_id}) |"
+              echo "| Result | ${apply_conclusion} |"
+            else
+              echo "apply-sonar-fixes.yml fires automatically when Copilot pushes to \`${TEMP_BRANCH}\`."
+              echo ""
+              echo "**Monitor:** Actions → apply-sonar-fixes.yml"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Final pipeline summary
+  # ────────────────────────────────────────────────────────────────────────────
+  pipeline-summary:
+    name: "Pipeline Summary"
+    needs: [create-branch, detect-frontend, jwt-redirect, auth-audit, health-check, sonar-scan, sonar-fix]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write summary
+        run: |
+          result_icon() {
+            case "$1" in
+              success)  echo "✅" ;;
+              skipped)  echo "⏭️" ;;
+              failure)  echo "❌" ;;
+              cancelled) echo "🚫" ;;
+              *)         echo "⚪" ;;
+            esac
+          }
+
+          {
+            echo "## 🚀 Pipeline Run — Summary"
+            echo ""
+            echo "| # | Job | Result |"
+            echo "|---|-----|--------|"
+            echo "| 1a | Create Temp Branch | $(result_icon '${{ needs.create-branch.result }}') ${{ needs.create-branch.result }} |"
+            echo "| 1b | Detect Frontend    | $(result_icon '${{ needs.detect-frontend.result }}') ${{ needs.detect-frontend.result }} — ${{ needs.detect-frontend.outputs.frontend_tech }} |"
+            echo "| 2  | JWT Redirect Flow  | $(result_icon '${{ needs.jwt-redirect.result }}') ${{ needs.jwt-redirect.result }} |"
+            echo "| 4  | Auth Audit         | $(result_icon '${{ needs.auth-audit.result }}') ${{ needs.auth-audit.result }} |"
+            echo "| 5  | Health Check       | $(result_icon '${{ needs.health-check.result }}') ${{ needs.health-check.result }} |"
+            echo "| 6  | Sonar Scan         | $(result_icon '${{ needs.sonar-scan.result }}') ${{ needs.sonar-scan.result }} |"
+            echo "| 7  | Sonar Fix (apply)  | $(result_icon '${{ needs.sonar-fix.result }}') ${{ needs.sonar-fix.result }} |"
+            echo ""
+            echo "### Inputs"
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Base Branch       | \`${{ inputs.base-branch }}\` |"
+            echo "| Temp Branch       | \`${{ needs.create-branch.outputs.temp_branch }}\` |"
+            echo "| Destinations      | \`${{ inputs.input-destination }}\` |"
+            echo "| Config API        | \`${{ inputs.config-api-url }}\` |"
+            echo "| Server URLs       | \`${{ inputs.server-urls || '(none)' }}\` |"
+            echo "| Has Frontend      | ${{ needs.detect-frontend.outputs.has_frontend }} (${{ needs.detect-frontend.outputs.frontend_tech }}) |"
+          } >> "$GITHUB_STEP_SUMMARY"

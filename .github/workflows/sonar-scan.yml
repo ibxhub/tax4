@@ -1,0 +1,522 @@
+name: "2 · SonarQube Scan & Assign Copilot"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Step 2 of 2 — run AFTER create-temp-branch.yml has created the temp branch.
+#
+# Takes the temp branch name as input, scans it with SonarQube, and creates a
+# GitHub issue assigned to Copilot to fix issues directly on that same branch.
+# apply-sonar-fixes.yml then propagates the fixes to the destination branches.
+#
+# Required repository secrets
+#   SONAR_TOKEN           – SonarQube / SonarCloud auth token
+#   SONAR_HOST_URL        – e.g. https://sonarqube.example.com
+#   AZURE_TENANT_ID       – Azure AD tenant ID
+#   AZURE_CLIENT_ID       – App registration client ID (needs Sites.ReadWrite.All)
+#   AZURE_CLIENT_SECRET   – App registration client secret
+#
+# Required repository variables
+#   SONAR_PROJECT_KEY     – SonarQube project key
+#   SHAREPOINT_SITE_ID    – SharePoint site ID (from Graph API)
+#   SHAREPOINT_DRIVE_ID   – Document library drive ID (from Graph API)
+#   SHAREPOINT_FOLDER     – Base folder path, e.g. SonarQube-Reports
+# ──────────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_call:
+    inputs:
+      temp-branch:
+        required: true
+        type: string
+      input-destination:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  scan:
+    name: "Scan & Assign"
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── Checkout the temp branch and record its current HEAD as initial SHA ─
+      - name: Checkout temp branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.temp-branch }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Record initial SHA and report folder
+        id: init
+        run: |
+          echo "initial_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          TIMESTAMP=$(date -u +"%Y-%m-%d")
+          echo "report_folder=${{ vars.SHAREPOINT_FOLDER }}/${TIMESTAMP}-run-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          echo "Scanning : ${{ inputs.temp-branch }} @ $(git rev-parse HEAD)"
+
+      # ── SonarQube scan ─────────────────────────────────────────────────────
+      - name: Run SonarQube scan
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN:    ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        with:
+          args: >
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+            -Dsonar.branch.name=${{ inputs.temp-branch }}
+            -Dsonar.scm.revision=${{ github.sha }}
+
+      # ── Poll until SonarQube indexes the result ────────────────────────────
+      - name: Wait for SonarQube analysis to complete
+        env:
+          SONAR_TOKEN:    ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          PROJECT_KEY:    ${{ vars.SONAR_PROJECT_KEY }}
+          TEMP_BRANCH:    ${{ inputs.temp-branch }}
+        run: |
+          for i in $(seq 1 24); do
+            STATUS=$(curl -sf -u "${SONAR_TOKEN}:" \
+              "${SONAR_HOST_URL}/api/ce/component?component=${PROJECT_KEY}&branch=${TEMP_BRANCH}" \
+              | jq -r '.current.status // "PENDING"' 2>/dev/null || echo "PENDING")
+            echo "attempt $i/24 — $STATUS"
+            [[ "$STATUS" == "SUCCESS" || "$STATUS" == "FAILED" || "$STATUS" == "CANCELED" ]] && break
+            sleep 15
+          done
+
+      # ── Fetch issues + save report files ──────────────────────────────────
+      - name: Fetch SonarQube report and save files
+        id: report
+        env:
+          SONAR_TOKEN:    ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          PROJECT_KEY:    ${{ vars.SONAR_PROJECT_KEY }}
+          TEMP_BRANCH:    ${{ inputs.temp-branch }}
+          RUN_NUMBER:     ${{ github.run_number }}
+          RUN_ID:         ${{ github.run_id }}
+          REPO:           ${{ github.repository }}
+          SERVER_URL:     ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+
+          QG_JSON=$(curl -sf -u "${SONAR_TOKEN}:" \
+            "${SONAR_HOST_URL}/api/qualitygates/project_status?projectKey=${PROJECT_KEY}&branch=${TEMP_BRANCH}")
+          QG_STATUS=$(echo "$QG_JSON" | jq -r '.projectStatus.status // "UNKNOWN"')
+
+          ISSUES_JSON=$(curl -sf -u "${SONAR_TOKEN}:" \
+            "${SONAR_HOST_URL}/api/issues/search?componentKeys=${PROJECT_KEY}&branch=${TEMP_BRANCH}&statuses=OPEN&ps=100&s=SEVERITY&asc=false")
+
+          TOTAL=$(echo "$ISSUES_JSON"    | jq '.total')
+          BUGS=$(echo "$ISSUES_JSON"     | jq '[.issues[] | select(.type=="BUG")] | length')
+          VULNS=$(echo "$ISSUES_JSON"    | jq '[.issues[] | select(.type=="VULNERABILITY")] | length')
+          SMELLS=$(echo "$ISSUES_JSON"   | jq '[.issues[] | select(.type=="CODE_SMELL")] | length')
+          HOTSPOTS=$(echo "$ISSUES_JSON" | jq '[.issues[] | select(.type=="SECURITY_HOTSPOT")] | length')
+
+          # ── 1. Raw JSON report ───────────────────────────────────────────
+          jq -n \
+            --argjson qg      "$QG_JSON" \
+            --argjson issues  "$ISSUES_JSON" \
+            --arg     branch  "$TEMP_BRANCH" \
+            --arg     run     "$RUN_NUMBER" \
+            --arg     ts      "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
+            '{
+               generatedAt: $ts,
+               runNumber:   $run,
+               scanBranch:  $branch,
+               qualityGate: $qg.projectStatus,
+               issues:      $issues
+             }' > sonar-report.json
+
+          # ── 2. Markdown report ───────────────────────────────────────────
+          DASHBOARD_URL="${SONAR_HOST_URL}/dashboard?id=${PROJECT_KEY}&branch=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "${TEMP_BRANCH}")"
+          RUN_URL="${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}"
+
+          {
+            echo "# SonarQube Scan Report"
+            echo ""
+            echo "> Generated by workflow run [#${RUN_NUMBER}](${RUN_URL}) on $(date -u +"%Y-%m-%d %H:%M UTC")"
+            echo ""
+            echo "## Scan Metadata"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Scan Branch  | \`${TEMP_BRANCH}\` |"
+            echo "| Quality Gate | ${QG_STATUS} |"
+            echo "| Dashboard    | [View on SonarQube](${DASHBOARD_URL}) |"
+            echo ""
+            echo "## Issue Summary"
+            echo ""
+            echo "| Type | Count |"
+            echo "|------|-------|"
+            echo "| Bugs               | ${BUGS}     |"
+            echo "| Vulnerabilities    | ${VULNS}    |"
+            echo "| Security Hotspots  | ${HOTSPOTS} |"
+            echo "| Code Smells        | ${SMELLS}   |"
+            echo "| **Total**          | **${TOTAL}** |"
+            echo ""
+            echo "## All Issues"
+            echo ""
+            echo "| Severity | Type | Rule | Message | File | Line |"
+            echo "|----------|------|------|---------|------|------|"
+            echo "$ISSUES_JSON" | jq -r '
+              .issues[] |
+              "| \(.severity) | \(.type) | \(.rule) | \(.message | gsub("[|]"; "I") | .[0:100]) | \(.component | split(":")[1] // .component) | \(.line // "N/A") |"
+            '
+          } > sonar-report.md
+
+          # ── Outputs ──────────────────────────────────────────────────────
+          {
+            echo "total=$TOTAL"
+            echo "bugs=$BUGS"
+            echo "vulnerabilities=$VULNS"
+            echo "code_smells=$SMELLS"
+            echo "hotspots=$HOTSPOTS"
+            echo "quality_gate=$QG_STATUS"
+            echo "has_issues=$([ "$TOTAL" -gt 0 ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
+          ISSUES_TABLE=$(echo "$ISSUES_JSON" | jq -r '
+            .issues[:30][] |
+            "| \(.severity) | \(.type) | \(.message | gsub("[|]"; "I") | .[0:120]) | \(.component | split(":")[1] // .component):\(.line // "N/A") |"
+          ')
+          {
+            echo "issues_table<<SONAR_TABLE_EOF"
+            echo "$ISSUES_TABLE"
+            echo "SONAR_TABLE_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "sonar-report.json ($(wc -c < sonar-report.json) bytes), sonar-report.md ($(wc -c < sonar-report.md) bytes)"
+
+      # ── Generate static HTML report ───────────────────────────────────────
+      - name: Generate HTML report
+        if: always()
+        env:
+          RUN_NUMBER:     ${{ github.run_number }}
+          RUN_ID:         ${{ github.run_id }}
+          SCAN_BRANCH:    ${{ inputs.temp-branch }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          PROJECT_KEY:    ${{ vars.SONAR_PROJECT_KEY }}
+          SERVER_URL:     ${{ github.server_url }}
+          REPO:           ${{ github.repository }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, html as htmllib
+          from datetime import datetime
+
+          try:
+              with open('sonar-report.json') as f:
+                  data = json.load(f)
+          except Exception:
+              data = {}
+
+          issues    = data.get('issues',     {}).get('issues', [])
+          qg_status = data.get('qualityGate',{}).get('status', 'UNKNOWN')
+
+          bugs      = sum(1 for i in issues if i.get('type') == 'BUG')
+          vulns     = sum(1 for i in issues if i.get('type') == 'VULNERABILITY')
+          smells    = sum(1 for i in issues if i.get('type') == 'CODE_SMELL')
+          hotspots  = sum(1 for i in issues if i.get('type') == 'SECURITY_HOTSPOT')
+          total     = len(issues)
+
+          run_number  = os.environ.get('RUN_NUMBER', '')
+          scan_branch = os.environ.get('SCAN_BRANCH', '')
+          sonar_url   = os.environ.get('SONAR_HOST_URL', '')
+          project_key = os.environ.get('PROJECT_KEY', '')
+          server_url  = os.environ.get('SERVER_URL', '')
+          repo        = os.environ.get('REPO', '')
+          run_url     = f"{server_url}/{repo}/actions/runs/{os.environ.get('RUN_ID','')}"
+          dashboard   = f"{sonar_url}/dashboard?id={project_key}&branch={scan_branch}"
+          generated   = datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')
+
+          qg_class = 'qg-pass' if qg_status == 'OK' else 'qg-fail'
+          qg_label = '✅ PASSED' if qg_status == 'OK' else '❌ FAILED'
+
+          sev_order = {'BLOCKER':0,'CRITICAL':1,'MAJOR':2,'MINOR':3,'INFO':4}
+
+          rows = ''
+          for issue in sorted(issues, key=lambda i: sev_order.get(i.get('severity',''), 9)):
+              sev  = htmllib.escape(issue.get('severity', ''))
+              typ  = htmllib.escape(issue.get('type', ''))
+              msg  = htmllib.escape(issue.get('message', '')[:160])
+              rule = htmllib.escape(issue.get('rule', ''))
+              comp_raw = issue.get('component', '')
+              comp = htmllib.escape(comp_raw.split(':')[-1] if ':' in comp_raw else comp_raw)
+              line = issue.get('line', 'N/A')
+              rows += (
+                  f'<tr>'
+                  f'<td><span class="badge sev-{sev}">{sev}</span></td>'
+                  f'<td><span class="badge typ-{typ}">{typ.replace("_"," ")}</span></td>'
+                  f'<td class="mono">{rule}</td>'
+                  f'<td>{msg}</td>'
+                  f'<td class="mono">{comp}:{line}</td>'
+                  f'</tr>'
+              )
+
+          page = f"""<!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <title>SonarQube Report — Run #{run_number}</title>
+            <style>
+              *{{box-sizing:border-box;margin:0;padding:0}}
+              body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f0f2f5;color:#1a1a2e}}
+              a{{color:#1565c0;text-decoration:none}}a:hover{{text-decoration:underline}}
+              header{{background:linear-gradient(135deg,#0d47a1,#1976d2);color:#fff;padding:28px 40px}}
+              header h1{{font-size:1.6rem;font-weight:700;letter-spacing:-.5px}}
+              header p{{opacity:.8;font-size:.875rem;margin-top:6px}}
+              main{{max-width:1300px;margin:0 auto;padding:32px 24px}}
+              .meta{{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:28px}}
+              .meta-card{{background:#fff;border-radius:10px;padding:14px 20px;box-shadow:0 1px 6px rgba(0,0,0,.08);flex:1;min-width:180px}}
+              .meta-card .k{{font-size:.7rem;text-transform:uppercase;letter-spacing:.6px;color:#90a4ae;margin-bottom:4px}}
+              .meta-card .v{{font-size:.95rem;font-weight:600;font-family:monospace}}
+              .cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:16px;margin-bottom:32px}}
+              .card{{background:#fff;border-radius:10px;padding:22px 16px;text-align:center;box-shadow:0 1px 6px rgba(0,0,0,.08);border-top:4px solid #ccc}}
+              .card .num{{font-size:2.6rem;font-weight:800;line-height:1}}
+              .card .lbl{{font-size:.78rem;text-transform:uppercase;letter-spacing:.5px;color:#78909c;margin-top:6px}}
+              .c-total{{border-color:#37474f}}.c-total .num{{color:#37474f}}
+              .c-bug{{border-color:#e53935}}.c-bug .num{{color:#e53935}}
+              .c-vuln{{border-color:#8e24aa}}.c-vuln .num{{color:#8e24aa}}
+              .c-hot{{border-color:#f4511e}}.c-hot .num{{color:#f4511e}}
+              .c-smell{{border-color:#1e88e5}}.c-smell .num{{color:#1e88e5}}
+              .qg-pass{{display:inline-block;background:#e8f5e9;color:#2e7d32;padding:5px 18px;border-radius:20px;font-weight:700;font-size:.9rem}}
+              .qg-fail{{display:inline-block;background:#ffebee;color:#c62828;padding:5px 18px;border-radius:20px;font-weight:700;font-size:.9rem}}
+              .tbl-wrap{{background:#fff;border-radius:10px;box-shadow:0 1px 6px rgba(0,0,0,.08);overflow:hidden}}
+              .tbl-header{{display:flex;align-items:center;justify-content:space-between;padding:16px 20px;border-bottom:1px solid #eceff1}}
+              .tbl-header h2{{font-size:1rem;font-weight:600;color:#37474f}}
+              input#search{{border:1px solid #cfd8dc;border-radius:6px;padding:7px 12px;font-size:.85rem;width:260px;outline:none}}
+              input#search:focus{{border-color:#1976d2}}
+              table{{width:100%;border-collapse:collapse}}
+              th{{background:#37474f;color:#fff;padding:11px 16px;text-align:left;font-size:.78rem;text-transform:uppercase;letter-spacing:.5px;white-space:nowrap}}
+              td{{padding:10px 16px;border-bottom:1px solid #eceff1;font-size:.855rem;vertical-align:top}}
+              tr:last-child td{{border-bottom:none}}
+              tr:hover td{{background:#f5f7fa}}
+              .mono{{font-family:monospace;font-size:.8rem;color:#546e7a}}
+              .badge{{display:inline-block;padding:2px 9px;border-radius:4px;font-size:.72rem;font-weight:700;white-space:nowrap}}
+              .sev-BLOCKER{{background:#b71c1c;color:#fff}}
+              .sev-CRITICAL{{background:#e53935;color:#fff}}
+              .sev-MAJOR{{background:#fb8c00;color:#fff}}
+              .sev-MINOR{{background:#fdd835;color:#333}}
+              .sev-INFO{{background:#e0e0e0;color:#555}}
+              .typ-BUG{{background:#ffcdd2;color:#b71c1c}}
+              .typ-VULNERABILITY{{background:#e1bee7;color:#6a1b9a}}
+              .typ-CODE SMELL{{background:#bbdefb;color:#1565c0}}
+              .typ-SECURITY HOTSPOT{{background:#ffe0b2;color:#bf360c}}
+              footer{{text-align:center;padding:24px;color:#b0bec5;font-size:.78rem}}
+            </style>
+          </head>
+          <body>
+          <header>
+            <h1>SonarQube Scan Report</h1>
+            <p>Run <a href="{run_url}" style="color:#90caf9">#{run_number}</a> &nbsp;·&nbsp; {generated}</p>
+          </header>
+          <main>
+            <div class="meta">
+              <div class="meta-card"><div class="k">Scan Branch</div><div class="v">{scan_branch}</div></div>
+              <div class="meta-card"><div class="k">Quality Gate</div><div class="v"><span class="{qg_class}">{qg_label}</span></div></div>
+              <div class="meta-card"><div class="k">SonarQube</div><div class="v"><a href="{dashboard}">View Dashboard →</a></div></div>
+            </div>
+
+            <div class="cards">
+              <div class="card c-total"><div class="num">{total}</div><div class="lbl">Total Issues</div></div>
+              <div class="card c-bug"><div class="num">{bugs}</div><div class="lbl">Bugs</div></div>
+              <div class="card c-vuln"><div class="num">{vulns}</div><div class="lbl">Vulnerabilities</div></div>
+              <div class="card c-hot"><div class="num">{hotspots}</div><div class="lbl">Hotspots</div></div>
+              <div class="card c-smell"><div class="num">{smells}</div><div class="lbl">Code Smells</div></div>
+            </div>
+
+            <div class="tbl-wrap">
+              <div class="tbl-header">
+                <h2>All Issues &nbsp;<span style="color:#90a4ae;font-weight:400">({total})</span></h2>
+                <input id="search" type="text" placeholder="Filter issues…" oninput="filterTable(this.value)">
+              </div>
+              <table id="issues">
+                <thead><tr>
+                  <th>Severity</th><th>Type</th><th>Rule</th><th>Message</th><th>Location</th>
+                </tr></thead>
+                <tbody>{rows}</tbody>
+              </table>
+            </div>
+          </main>
+          <footer>Generated by GitHub Actions · SonarQube Scan Pipeline</footer>
+          <script>
+            function filterTable(q){{
+              q = q.toLowerCase();
+              document.querySelectorAll('#issues tbody tr').forEach(r => {{
+                r.style.display = r.textContent.toLowerCase().includes(q) ? '' : 'none';
+              }});
+            }}
+          </script>
+          </body></html>"""
+
+          with open('sonar-report.html', 'w') as f:
+              f.write(page)
+          print(f"Generated sonar-report.html ({len(page)} bytes, {total} issues)")
+          PYEOF
+
+      # ── Upload report files to SharePoint ─────────────────────────────────
+      - name: Upload report files to SharePoint
+        if: always()
+        env:
+          AZURE_TENANT_ID:      ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID:      ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET:  ${{ secrets.AZURE_CLIENT_SECRET }}
+          SHAREPOINT_SITE_ID:   ${{ vars.SHAREPOINT_SITE_ID }}
+          SHAREPOINT_DRIVE_ID:  ${{ vars.SHAREPOINT_DRIVE_ID }}
+          REPORT_FOLDER:        ${{ steps.init.outputs.report_folder }}
+        run: |
+          set -euo pipefail
+
+          TOKEN=$(curl -sf -X POST \
+            "https://login.microsoftonline.com/${AZURE_TENANT_ID}/oauth2/v2.0/token" \
+            -d "grant_type=client_credentials" \
+            -d "client_id=${AZURE_CLIENT_ID}" \
+            -d "client_secret=${AZURE_CLIENT_SECRET}" \
+            -d "scope=https%3A%2F%2Fgraph.microsoft.com%2F.default" \
+            | jq -r '.access_token')
+
+          upload_file() {
+            local LOCAL_FILE="$1"
+            local REMOTE_NAME="$2"
+            local UPLOAD_URL="https://graph.microsoft.com/v1.0/sites/${SHAREPOINT_SITE_ID}/drives/${SHAREPOINT_DRIVE_ID}/root:/${REPORT_FOLDER}/${REMOTE_NAME}:/content"
+            local HTTP_STATUS
+
+            HTTP_STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+              -X PUT \
+              -H "Authorization: Bearer ${TOKEN}" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@${LOCAL_FILE}" \
+              "${UPLOAD_URL}" 2>&1)
+
+            if [[ "$HTTP_STATUS" =~ ^2 ]]; then
+              echo "✅ Uploaded ${REMOTE_NAME} → SharePoint/${REPORT_FOLDER}/"
+            else
+              echo "❌ Upload failed for ${REMOTE_NAME} (HTTP ${HTTP_STATUS})"
+              return 1
+            fi
+          }
+
+          [ -f sonar-report.json ] && upload_file sonar-report.json "sonar-report.json"
+          [ -f sonar-report.md   ] && upload_file sonar-report.md   "sonar-report.md"
+          [ -f sonar-report.html ] && upload_file sonar-report.html "sonar-report.html"
+
+      # ── Create GitHub issue and assign to Copilot ─────────────────────────
+      - name: Create GitHub issue and assign to Copilot
+        id: issue
+        if: steps.report.outputs.has_issues == 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const total        = '${{ steps.report.outputs.total }}';
+            const bugs         = '${{ steps.report.outputs.bugs }}';
+            const vulns        = '${{ steps.report.outputs.vulnerabilities }}';
+            const smells       = '${{ steps.report.outputs.code_smells }}';
+            const hotspots     = '${{ steps.report.outputs.hotspots }}';
+            const qgStatus     = '${{ steps.report.outputs.quality_gate }}';
+            const qgBadge      = qgStatus === 'OK' ? '✅ PASSED' : '❌ FAILED';
+            const tempBranch   = '${{ inputs.temp-branch }}';
+            const initialSha   = '${{ steps.init.outputs.initial_sha }}';
+            const issuesTable  = `${{ steps.report.outputs.issues_table }}`;
+            const reportFolder = '${{ steps.init.outputs.report_folder }}';
+            const sonarUrl     = '${{ secrets.SONAR_HOST_URL }}';
+            const projectKey   = '${{ vars.SONAR_PROJECT_KEY }}';
+
+            const destinations = '${{ inputs.input-destination }}'
+              .split(',').map(b => b.trim()).filter(Boolean);
+
+            const dashboardUrl =
+              `${sonarUrl}/dashboard?id=${encodeURIComponent(projectKey)}&branch=${encodeURIComponent(tempBranch)}`;
+
+            const body = [
+              `## 🔍 SonarQube Scan Report`,
+              ``,
+              `> Automated scan — workflow run [#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})`,
+              ``,
+              `### Scan Metadata`,
+              `| Field | Value |`,
+              `|-------|-------|`,
+              `| Scan Branch     | \`${tempBranch}\` |`,
+              `| Quality Gate    | ${qgBadge} |`,
+              `| Target Branches | ${destinations.map(b => `\`${b}\``).join(', ')} |`,
+              `| Full Report     | [SonarQube Dashboard](${dashboardUrl}) |`,
+              `| SharePoint      | \`${reportFolder}/\` |`,
+              ``,
+              `### Issue Summary`,
+              `| Type | Count |`,
+              `|------|-------|`,
+              `| 🐛 Bugs              | ${bugs}     |`,
+              `| 🔒 Vulnerabilities   | ${vulns}    |`,
+              `| 🔥 Security Hotspots | ${hotspots} |`,
+              `| 💨 Code Smells       | ${smells}   |`,
+              `| **Total**            | **${total}** |`,
+              ``,
+              `### Top Issues _(first 30 of ${total})_`,
+              `| Severity | Type | Message | Location |`,
+              `|----------|------|---------|----------|`,
+              issuesTable,
+              ``,
+              `---`,
+              ``,
+              `## 🤖 Copilot — Instructions`,
+              ``,
+              `**Fix the issues by committing directly to \`${tempBranch}\`. Do NOT open a pull request.**`,
+              ``,
+              `\`\`\`bash`,
+              `git fetch origin`,
+              `git checkout ${tempBranch}`,
+              `# fix all SonarQube issues listed above`,
+              `git add -A`,
+              `git commit -m "fix: resolve SonarQube issues"`,
+              `git push origin ${tempBranch}`,
+              `\`\`\``,
+              ``,
+              `- Prioritise **Bugs** and **Vulnerabilities** first`,
+              `- See [SonarQube Dashboard](${dashboardUrl}) for full details`,
+              ``,
+              `Once you push, the pipeline will propagate your fixes to:`,
+              destinations.map(b => `- \`${b}\``).join('\n'),
+              ``,
+              `<!-- sonar:temp-branch=${tempBranch} -->`,
+              `<!-- sonar:initial-sha=${initialSha} -->`,
+              `<!-- sonar:destinations=${destinations.join(',')} -->`,
+              `<!-- sonar:report-folder=${reportFolder} -->`,
+            ].join('\n');
+
+            const { data: issue } = await github.rest.issues.create({
+              owner:     context.repo.owner,
+              repo:      context.repo.repo,
+              title:     `[SonarQube] Fix ${total} issue(s) on \`${tempBranch}\` — run #${{ github.run_number }}`,
+              body,
+              labels:    ['sonarqube'],
+              assignees: ['copilot'],
+            });
+
+            core.setOutput('number', String(issue.number));
+            core.setOutput('url',    issue.html_url);
+            console.log(`Issue created: ${issue.html_url}`);
+
+      - name: No issues found
+        if: steps.report.outputs.has_issues == 'false'
+        run: |
+          echo "✅ SonarQube found 0 open issues. Nothing to fix."
+          echo "## ✅ No Issues Found — Quality Gate: ${{ steps.report.outputs.quality_gate }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Scan Summary"
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Scan Branch  | \`${{ inputs.temp-branch }}\` |"
+            echo "| Initial SHA  | \`${{ steps.init.outputs.initial_sha }}\` |"
+            echo "| Quality Gate | ${{ steps.report.outputs.quality_gate || 'N/A' }} |"
+            echo "| Total Issues | ${{ steps.report.outputs.total || '0' }} |"
+            echo "| SharePoint   | \`${{ steps.init.outputs.report_folder }}/\` |"
+            if [ "${{ steps.report.outputs.has_issues }}" = "true" ]; then
+              echo "| GitHub Issue | [#${{ steps.issue.outputs.number }}](${{ steps.issue.outputs.url }}) |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

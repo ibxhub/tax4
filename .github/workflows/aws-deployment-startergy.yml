@@ -1,0 +1,1423 @@
+# AWS Deployment Strategy — detects stack type (frontend/ + backend/ monorepos).
+# Port, health, and DB_PATH are auto-detected from repo source (backend/, Dockerfile, server.js, etc.).
+# Copilot adds deployment files only: Dockerfile (ECS) and/or Makefile (S3) — never application source.
+#
+# static-html-s3 / uploaded-html-site (frontend-only): S3 deploy via Makefile (no Docker/nginx).
+# Fullstack combos (HTML/React + Go/Python/Node): deploy as backend (ECS); UI ships in the container.
+# Split frontend/ + backend/: docker build -f backend/Dockerfile . (repo-root context); COPY backend/… and frontend/ — never COPY ../frontend/dist.
+# uploaded-html-site: Copilot issue instructs rename to index.html; before PR merge,
+# normalize-uploaded-html-index.sh runs on the Copilot branch automatically.
+#
+# Copilot-first: assign with up to 2 startup-error reassign cycles (AGENT_STARTUP_RETRY_MAX).
+# If no Copilot PR is merged (pr_merged=false), optional Claude CLI fallback generates
+# Dockerfile/Makefile and commits to the base branch (enable-claude-fallback, default true).
+
+name: AWS Deployment Strategy + Copilot Issue
+
+on:
+  workflow_call:
+    inputs:
+      skip-copilot-issue:
+        description: "Skip Copilot issue creation"
+        required: false
+        type: boolean
+        default: false
+
+      enable-claude-fallback:
+        description: "When Copilot does not merge a PR, run Claude CLI deploy config generation"
+        required: false
+        type: boolean
+        default: true
+
+      port:
+        description: "Fallback port when repo has no signal (EXPOSE, PORT=, Go/Java/Python). Ignored when repo detects a port unless use-workflow-inputs is true."
+        required: false
+        type: string
+        default: "8074"
+
+      health-check-path:
+        description: "Fallback health path when repo auto-detect finds nothing. Ignored when repo detects a route unless use-workflow-inputs is true."
+        required: false
+        type: string
+        default: "/ping"
+
+      db-path:
+        description: "Fallback DB_PATH when repo auto-detect finds nothing"
+        required: false
+        type: string
+        default: ""
+
+      use-workflow-inputs:
+        description: "When true, workflow inputs override repo auto-detect"
+        required: false
+        type: boolean
+        default: false
+
+      base-branch:
+        description: "Branch to analyze and target for Copilot PRs (defaults to caller ref)"
+        required: false
+        type: string
+        default: ""
+
+    outputs:
+      project_type:
+        value: ${{ jobs.analyze.outputs.project_type }}
+
+      has_frontend:
+        value: ${{ jobs.analyze.outputs.has_frontend }}
+
+      has_backend:
+        value: ${{ jobs.analyze.outputs.has_backend }}
+
+      repo_shape:
+        value: ${{ jobs.analyze.outputs.repo_shape }}
+
+      backend_required:
+        value: ${{ jobs.analyze.outputs.backend_required }}
+
+      backend_confidence:
+        value: ${{ jobs.analyze.outputs.backend_confidence }}
+
+      backend_reason:
+        value: ${{ jobs.analyze.outputs.backend_reason }}
+
+      deployment_mode:
+        value: ${{ jobs.analyze.outputs.deployment_mode }}
+
+      port:
+        value: ${{ jobs.analyze.outputs.port }}
+
+      health_check_path:
+        value: ${{ jobs.analyze.outputs.health_check_path }}
+
+      port_source:
+        value: ${{ jobs.analyze.outputs.port_source }}
+
+      health_source:
+        value: ${{ jobs.analyze.outputs.health_source }}
+
+      db_path:
+        value: ${{ jobs.analyze.outputs.db_path }}
+
+      secrets_manager_required:
+        value: ${{ jobs.analyze.outputs.secrets_manager_required }}
+
+      secrets_manager_source:
+        value: ${{ jobs.analyze.outputs.secrets_manager_source }}
+
+      secrets_manager_reason:
+        value: ${{ jobs.analyze.outputs.secrets_manager_reason }}
+
+      container_secret_keys:
+        value: ${{ jobs.analyze.outputs.container_secret_keys }}
+
+  workflow_dispatch:
+    inputs:
+      skip-copilot-issue:
+        description: "Skip Copilot issue creation"
+        required: false
+        type: boolean
+        default: false
+
+      enable-claude-fallback:
+        description: "When Copilot does not merge a PR, run Claude CLI deploy config generation"
+        required: false
+        type: boolean
+        default: true
+
+      port:
+        description: "Application Port"
+        required: true
+        type: string
+        default: "8074"
+
+      health-check-path:
+        description: "Fallback health path"
+        required: true
+        type: string
+        default: "/ping"
+
+      db-path:
+        description: "Fallback DB_PATH"
+        required: false
+        type: string
+        default: ""
+
+      use-workflow-inputs:
+        description: "When true, port/health/db-path inputs override repo auto-detect"
+        required: false
+        type: boolean
+        default: false
+
+      base-branch:
+        description: "Branch to analyze and target for Copilot PRs (defaults to workflow ref)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: aws-strategy-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  analyze:
+    name: Analyze Repository
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      actions: write
+
+    outputs:
+      project_type: ${{ steps.detect.outputs.project_type }}
+      has_frontend: ${{ steps.detect.outputs.has_frontend }}
+      has_backend: ${{ steps.detect.outputs.has_backend }}
+      repo_shape: ${{ steps.detect.outputs.repo_shape }}
+      backend_required: ${{ steps.detect.outputs.backend_required }}
+      backend_confidence: ${{ steps.detect.outputs.backend_confidence }}
+      backend_reason: ${{ steps.detect.outputs.backend_reason }}
+      deployment_mode: ${{ steps.detect.outputs.deployment_mode }}
+      fullstack_layout: ${{ steps.detect.outputs.fullstack_layout }}
+      port: ${{ steps.detect.outputs.port }}
+      health_check_path: ${{ steps.detect.outputs.health_check_path }}
+      port_source: ${{ steps.detect.outputs.port_source }}
+      health_source: ${{ steps.detect.outputs.health_source }}
+      db_path: ${{ steps.detect.outputs.db_path }}
+      backend_root: ${{ steps.detect.outputs.backend_root }}
+      frontend_root: ${{ steps.detect.outputs.frontend_root }}
+      frontend_project_type: ${{ steps.detect.outputs.frontend_project_type }}
+      backend_project_type: ${{ steps.detect.outputs.backend_project_type }}
+      dockerfile_path: ${{ steps.detect.outputs.dockerfile_path }}
+      docker_build_context: ${{ steps.detect.outputs.docker_build_context }}
+      go_version: ${{ steps.detect.outputs.go_version }}
+      go_toolchain: ${{ steps.detect.outputs.go_toolchain }}
+      node_version: ${{ steps.detect.outputs.node_version }}
+      python_version: ${{ steps.detect.outputs.python_version }}
+      java_version: ${{ steps.detect.outputs.java_version }}
+      secrets_manager_required: ${{ steps.detect.outputs.secrets_manager_required }}
+      secrets_manager_source: ${{ steps.detect.outputs.secrets_manager_source }}
+      secrets_manager_reason: ${{ steps.detect.outputs.secrets_manager_reason }}
+      container_secret_keys: ${{ steps.detect.outputs.container_secret_keys }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base-branch || github.ref_name }}
+          fetch-depth: 0
+
+      - name: Detect Stack
+        id: detect
+        shell: bash
+        env:
+          INPUT_PORT: ${{ inputs.port }}
+          INPUT_HEALTH: ${{ inputs['health-check-path'] }}
+          INPUT_DB_PATH: ${{ inputs['db-path'] || '' }}
+          INPUT_OVERRIDE: ${{ inputs['use-workflow-inputs'] || 'false' }}
+          ANALYZE_HANDOFF: ${{ github.workspace }}/analyze-handoff.json
+        run: bash .github/scripts/detect-stack.sh
+
+      - name: Analyze summary
+        shell: bash
+        run: |
+          {
+            echo "## Analyze result"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Project type | \`${{ steps.detect.outputs.project_type }}\` |"
+            echo "| Frontend type | \`${{ steps.detect.outputs.frontend_project_type }}\` |"
+            echo "| Backend type | \`${{ steps.detect.outputs.backend_project_type }}\` |"
+            echo "| Frontend root | \`${{ steps.detect.outputs.frontend_root }}\` |"
+            echo "| Backend root | \`${{ steps.detect.outputs.backend_root }}\` |"
+            echo "| Fullstack layout | \`${{ steps.detect.outputs.fullstack_layout }}\` |"
+            echo "| Backend root | \`${{ steps.detect.outputs.backend_root }}\` |"
+            echo "| Docker build | \`${{ steps.detect.outputs.dockerfile_path }}\` (context: \`${{ steps.detect.outputs.docker_build_context }}\`) |"
+            echo "| Repo shape | \`${{ steps.detect.outputs.repo_shape }}\` |"
+            echo "| Deployment mode | \`${{ steps.detect.outputs.deployment_mode }}\` |"
+            echo "| Port / health (primary) | \`${{ steps.detect.outputs.port }}\` / \`${{ steps.detect.outputs.health_check_path }}\` |"
+            echo "| Port / health source | \`${{ steps.detect.outputs.port_source }}\` / \`${{ steps.detect.outputs.health_source }}\` |"
+            echo "| Workflow input (fallback only) | port=\`${{ inputs.port }}\` health=\`${{ inputs['health-check-path'] }}\` |"
+            echo "| DB path | \`${{ steps.detect.outputs.db_path }}\` (\`${{ steps.detect.outputs.db_path_source }}\`) |"
+            echo "| Detection | Repo wins over workflow inputs unless \`use-workflow-inputs=true\` |"
+            echo "| Frontend port / health | \`${{ steps.detect.outputs.frontend_port }}\` / \`${{ steps.detect.outputs.frontend_health_path }}\` |"
+            echo "| Backend port / health | \`${{ steps.detect.outputs.backend_port }}\` / \`${{ steps.detect.outputs.backend_health_path }}\` |"
+            echo "| Go (go.mod) | \`${{ steps.detect.outputs.go_version || '—' }}\` / \`${{ steps.detect.outputs.go_toolchain || '—' }}\` |"
+            echo "| Node (.nvmrc/engines) | \`${{ steps.detect.outputs.node_version || '—' }}\` |"
+            echo "| Python (pyproject/.python-version) | \`${{ steps.detect.outputs.python_version || '—' }}\` |"
+            echo "| Java (pom/Gradle) | \`${{ steps.detect.outputs.java_version || '—' }}\` |"
+            echo "| Backend code in repo | ${{ steps.detect.outputs.has_backend }} |"
+            echo "| Backend dependency (signals) | ${{ steps.detect.outputs.backend_required }} |"
+            echo "| Backend confidence | ${{ steps.detect.outputs.backend_confidence }} |"
+            echo "| Backend reason | ${{ steps.detect.outputs.backend_reason }} |"
+            echo "| Secrets Manager | ${{ steps.detect.outputs.secrets_manager_required }} (\`${{ steps.detect.outputs.secrets_manager_source }}\`: \`${{ steps.detect.outputs.secrets_manager_reason }}\`) |"
+            echo "| ECS secret keys (from repo) | \`${{ steps.detect.outputs.container_secret_keys || '—' }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preview Docker runtime (from repo manifests)
+        if: >-
+          contains(steps.detect.outputs.project_type, 'ecs') ||
+          contains(steps.detect.outputs.project_type, 'go') ||
+          contains(steps.detect.outputs.project_type, 'node') ||
+          contains(steps.detect.outputs.project_type, 'python') ||
+          steps.detect.outputs.project_type == 'java-springboot' ||
+          steps.detect.outputs.project_type == 'dotnet-api'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DF="${{ steps.detect.outputs.dockerfile_path }}"
+          CTX="${{ steps.detect.outputs.docker_build_context }}"
+          PT="${{ steps.detect.outputs.project_type }}"
+          [ -z "${DF}" ] || [ ! -f "${DF}" ] && DF="Dockerfile"
+          [ -z "${CTX}" ] && CTX="."
+          {
+            echo ""
+            echo "### Docker runtime (repo → effective ECS image)"
+            echo ""
+            echo "| Runtime | Detected from repo |"
+            echo "|---------|-------------------|"
+            echo "| Go | \`${{ steps.detect.outputs.go_version || '—' }}\` (\`${{ steps.detect.outputs.go_toolchain || '—' }}\`) |"
+            echo "| Node | \`${{ steps.detect.outputs.node_version || '—' }}\` |"
+            echo "| Python | \`${{ steps.detect.outputs.python_version || '—' }}\` |"
+            echo "| Java | \`${{ steps.detect.outputs.java_version || '—' }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ ! -f "${DF}" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "No \`${DF}\` yet — Copilot should add a Dockerfile; **do not pin** stale \`golang:1.23\` / \`node:18\` tags. Use repo-driven versions (see prepare-docker-build.sh)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          PREP="$(bash .github/scripts/prepare-docker-build.sh "${DF}" "${CTX}" 2>/dev/null | tail -1)"
+          {
+            echo ""
+            echo "Effective \`FROM\` lines after \`prepare-docker-build.sh\` (what deploy uses):"
+            echo ""
+            echo '```dockerfile'
+            grep -E '^(FROM[[:space:]]+(golang|node|python|eclipse-temurin|openjdk|amazoncorretto)|ENV GOTOOLCHAIN)' "${PREP}" || head -8 "${PREP}"
+            echo '```'
+            echo ""
+            echo "Pinned tags in committed \`${DF}\` are replaced at build time from **go.mod**, **.nvmrc** / **engines.node**, **pyproject.toml**, **pom.xml**, etc."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload analyze handoff artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: analyze-handoff
+          path: analyze-handoff.json
+
+  create-issue:
+    name: Create Copilot Issue
+    needs: analyze
+
+    if: ${{ always() && (github.event_name != 'workflow_call' || inputs.skip-copilot-issue != true) }}
+
+    outputs:
+      pr_merged: ${{ steps.assign.outputs.pr_merged }}
+      copilot_status: ${{ steps.assign.outputs.copilot_status }}
+      copilot_startup_gave_up: ${{ steps.assign.outputs.copilot_startup_gave_up }}
+      issue_number: ${{ steps.issue.outputs.number || steps.existing.outputs.issue_number }}
+
+    runs-on: ubuntu-latest
+
+    env:
+      EFFECTIVE_BASE_BRANCH: ${{ inputs.base-branch || github.ref_name }}
+
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      actions: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base-branch || github.ref_name }}
+          fetch-depth: 0
+          token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Check Existing Issue
+        id: existing
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          script: |
+            const { data: issues } =
+              await github.rest.issues.listForRepo({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                labels: 'aws-deployment-strategy',
+                state: 'open'
+              });
+
+            if (issues.length > 0) {
+              core.setOutput('exists', 'true');
+              core.setOutput('issue_number', issues[0].number);
+            } else {
+              core.setOutput('exists', 'false');
+            }
+
+      # Re-runs often reuse an open aws-deployment-strategy issue — refresh signals so Copilot sees current port/SM.
+      - name: Post latest analyze signals on open issue
+        if: steps.existing.outputs.exists == 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          script: |
+            const n = parseInt('${{ steps.existing.outputs.issue_number }}', 10);
+            const port = '${{ needs.analyze.outputs.port }}' || '—';
+            const health = '${{ needs.analyze.outputs.health_check_path }}' || '—';
+            const portSrc = '${{ needs.analyze.outputs.port_source }}' || '—';
+            const healthSrc = '${{ needs.analyze.outputs.health_source }}' || '—';
+            const sm = '${{ needs.analyze.outputs.secrets_manager_required }}' || 'false';
+            const smSrc = '${{ needs.analyze.outputs.secrets_manager_source }}' || 'none';
+            const smReason = '${{ needs.analyze.outputs.secrets_manager_reason }}' || 'none';
+            const smKeys = '${{ needs.analyze.outputs.container_secret_keys }}' || '—';
+            const baseBranch = '${{ env.EFFECTIVE_BASE_BRANCH }}';
+            const body = [
+              '### Stack analyze (this run) — use these values',
+              '',
+              `**Target branch for PR:** \`${baseBranch}\``,
+              '',
+              '| Signal | Value | Source |',
+              '|--------|-------|--------|',
+              `| Port | **${port}** | ${portSrc} |`,
+              `| Health | **${health}** | ${healthSrc} |`,
+              `| Secrets Manager | **${sm}** | ${smSrc}: ${smReason} |`,
+              `| ECS secret keys | \`${smKeys}\` | repo templates |`,
+              '',
+              'Put **ENV PORT** and **EXPOSE** in the Dockerfile to match the detected port. Do not change application source unless required for health route.',
+              sm === 'true'
+                ? 'Secrets Manager is required — keep existing `.env.example` / secrets templates (placeholder values only); infra seeds SM from detected keys.'
+                : '',
+            ].filter(Boolean).join('\n');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: n,
+              body,
+            });
+
+      - name: Detect missing deployment files
+        id: scaffold
+        shell: bash
+        env:
+          PROJECT_TYPE: ${{ needs.analyze.outputs.project_type }}
+          FRONTEND_TYPE: ${{ needs.analyze.outputs.frontend_project_type }}
+          REPO_SHAPE: ${{ needs.analyze.outputs.repo_shape }}
+          HAS_BE: ${{ needs.analyze.outputs.has_backend }}
+          BACKEND_REQUIRED: ${{ needs.analyze.outputs.backend_required }}
+          BACKEND_REASON: ${{ needs.analyze.outputs.backend_reason }}
+          DEPLOYMENT_MODE: ${{ needs.analyze.outputs.deployment_mode }}
+          FULLSTACK_LAYOUT: ${{ needs.analyze.outputs.fullstack_layout }}
+          PORT: ${{ needs.analyze.outputs.port }}
+          HEALTH_PATH: ${{ needs.analyze.outputs.health_check_path }}
+          PORT_SOURCE: ${{ needs.analyze.outputs.port_source }}
+          HEALTH_SOURCE: ${{ needs.analyze.outputs.health_source }}
+          SECRETS_MANAGER_REQUIRED: ${{ needs.analyze.outputs.secrets_manager_required }}
+          CONTAINER_SECRET_KEYS: ${{ needs.analyze.outputs.container_secret_keys }}
+          BACKEND_ROOT: ${{ needs.analyze.outputs.backend_root }}
+          FRONTEND_ROOT: ${{ needs.analyze.outputs.frontend_root }}
+        run: |
+          set -euo pipefail
+          source .github/scripts/fullstack-layout.sh
+          PORT="${PORT}"
+          HEALTH_PATH="${HEALTH_PATH}"
+          FULLSTACK_LAYOUT="${FULLSTACK_LAYOUT:-$(classify_fullstack_layout 2>/dev/null || echo none)}"
+          echo "Scaffold targets: layout=${FULLSTACK_LAYOUT} port=${PORT} (${PORT_SOURCE:-analyze}) health=${HEALTH_PATH} (${HEALTH_SOURCE:-analyze}) sm=${SECRETS_MANAGER_REQUIRED:-false} keys=${CONTAINER_SECRET_KEYS:-—}"
+
+          eval "$(bash .github/scripts/resolve-docker-build.sh --shell 2>/dev/null || true)"
+          DOCKERFILE_PATH="${DOCKERFILE_PATH:-Dockerfile}"
+          DOCKER_BUILD_CONTEXT="${DOCKER_BUILD_CONTEXT:-.}"
+          BACKEND_ROOT="${BACKEND_ROOT:-.}"
+          echo "Docker target: ${DOCKERFILE_PATH} (context: ${DOCKER_BUILD_CONTEXT}) backend_root=${BACKEND_ROOT}"
+
+          need_scaffold=false
+          MISSING=()
+
+          add_missing() {
+            local path="$1"
+            local note="${2:-}"
+            if [ ! -e "${path}" ]; then
+              MISSING+=("${path}|${note}")
+              need_scaffold=true
+            fi
+          }
+
+          add_scaffold_gap() {
+            local path="$1"
+            local note="${2:-}"
+            MISSING+=("${path}|${note}")
+            need_scaffold=true
+          }
+
+          _dockerfile_port_matches() {
+            local df="$1"
+            local expected_port="$2"
+            local escaped_port
+            [ -f "${df}" ] || return 1
+            escaped_port="$(printf '%s' "$expected_port" | sed -e 's/[][\\/.*^$+?{}|()]/\\&/g')"
+            grep -Eq "^[[:space:]]*EXPOSE[[:space:]]+\\\$\\{?PORT\\}?([[:space:]]|$)" "${df}" || \
+              grep -Eq "^[[:space:]]*EXPOSE[[:space:]]+${escaped_port}([[:space:]#]|$)" "${df}"
+          }
+
+          _dockerfile_health_path_matches() {
+            local df="$1"
+            local expected_path="$2"
+            local escaped_path
+            [ -f "${df}" ] || return 1
+            escaped_path="$(printf '%s' "$expected_path" | sed -e 's/[][\\/.*^$+?{}|()]/\\&/g')"
+            grep -Eq "HEALTH_CHECK_PATH[[:space:]]*=[[:space:]]*\\\$\\{?HEALTH_CHECK_PATH\\}?" "${df}" || \
+              grep -Eq "HEALTH_CHECK_PATH[[:space:]]*=[[:space:]]*[\"']?${escaped_path}[\"']?([[:space:]#]|$)" "${df}"
+          }
+
+          _dockerfile_pins_go() {
+            local df="$1"
+            [ -f "${df}" ] && grep -qE '^FROM[[:space:]]+golang:[0-9]' "${df}" 2>/dev/null
+          }
+          _dockerfile_pins_node() {
+            local df="$1"
+            [ -f "${df}" ] && grep -qE '^FROM[[:space:]]+node:[0-9]' "${df}" 2>/dev/null
+          }
+          _dockerfile_pins_python() {
+            local df="$1"
+            [ -f "${df}" ] && grep -qE '^FROM[[:space:]]+python:[0-9]' "${df}" 2>/dev/null
+          }
+          _dockerfile_pins_java() {
+            local df="$1"
+            [ -f "${df}" ] && grep -qE '^FROM[[:space:]]+(eclipse-temurin|openjdk|amazoncorretto):[0-9]' "${df}" 2>/dev/null
+          }
+
+          _dockerfile_runtime_scaffold_hint() {
+            case "${PROJECT_TYPE}" in
+              go-server-ecs|go-serverless)
+                echo "FROM golang:alpine + ENV GOTOOLCHAIN=auto (version from go.mod); port ${PORT}, health ${HEALTH_PATH}"
+                ;;
+              node-server-ecs|react-bff-ecs|node-serverless)
+                echo "FROM node (use .nvmrc or package.json engines.node — CI sets node:{major}-alpine); port ${PORT}, health ${HEALTH_PATH}"
+                ;;
+              python-server-ecs)
+                echo "FROM python (use .python-version or pyproject.toml requires-python); port ${PORT}, health ${HEALTH_PATH}"
+                ;;
+              java-springboot)
+                echo "FROM eclipse-temurin (version from pom.xml / Gradle); port ${PORT}, health ${HEALTH_PATH}"
+                ;;
+              *)
+                echo "API image for ECS — port ${PORT}, health ${HEALTH_PATH}; runtime from repo manifests"
+                ;;
+            esac
+          }
+
+          _backend_layout_is_root() {
+            [ "${BACKEND_ROOT}" = "." ] || { [ -f go.mod ] && [ ! -f backend/go.mod ]; }
+          }
+
+          _backend_layout_is_folder() {
+            [ "${BACKEND_ROOT}" = "backend" ] || [ -f backend/go.mod ] || [ -f backend/package.json ]
+          }
+
+          _expected_dockerfile() {
+            if _backend_layout_is_root; then
+              echo "Dockerfile"
+            elif _backend_layout_is_folder; then
+              echo "backend/Dockerfile"
+            else
+              echo "${DOCKERFILE_PATH}"
+            fi
+          }
+
+          _root_dockerfile_is_nginx_static() {
+            [ -f Dockerfile ] && grep -qiE 'nginx|nginxinc/nginx' Dockerfile 2>/dev/null && \
+              ! grep -qiE '^[[:space:]]*(CMD|ENTRYPOINT).*\bnode\b' Dockerfile 2>/dev/null
+          }
+
+          _is_static_html_frontend() {
+            case "${FRONTEND_TYPE:-}" in
+              static-html-s3|uploaded-html-site) return 0 ;;
+            esac
+            case "${PROJECT_TYPE}" in
+              static-html-s3|uploaded-html-site) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          _is_split_fullstack_layout() {
+            [ "${FULLSTACK_LAYOUT}" = "split" ]
+          }
+
+          _is_root_backend_frontend_folder_layout() {
+            [ "${FULLSTACK_LAYOUT}" = "root-backend-frontend-folder" ]
+          }
+
+          _is_fullstack_model_b() {
+            [ "${REPO_SHAPE}" = "fullstack" ] && [ "${HAS_BE}" = "true" ]
+          }
+
+          _fullstack_bundle_build_context() {
+            _is_fullstack_model_b || return 1
+            fullstack_bundles_ui_in_ecs
+          }
+
+          _is_root_fullstack_layout() {
+            _is_fullstack_model_b || return 1
+            _is_split_fullstack_layout && return 1
+            local fe="${FRONTEND_ROOT:-.}"
+            local be="${BACKEND_ROOT:-.}"
+            [ -z "${fe}" ] && fe="."
+            [ -z "${be}" ] && be="."
+            if [ "${fe}" = "." ] && [ "${be}" = "." ]; then
+              return 0
+            fi
+            if [ "${DOCKERFILE_PATH:-Dockerfile}" = "Dockerfile" ] && [ "${DOCKER_BUILD_CONTEXT:-.}" = "." ]; then
+              return 0
+            fi
+            return 1
+          }
+
+          _dockerfile_bundles_frontend_paths() {
+            local df="$1"
+            [ -f "${df}" ] || return 1
+            grep -qE '^[[:space:]]*COPY[[:space:]]+frontend/' "${df}" 2>/dev/null || \
+              grep -qE '^[[:space:]]*COPY[[:space:]]+.*/frontend/dist' "${df}" 2>/dev/null
+          }
+
+          _is_go_backend() {
+            case "${PROJECT_TYPE}" in
+              go-server-ecs|go-serverless) return 0 ;;
+            esac
+            return 1
+          }
+
+          _makefile_deploy_path() {
+            local fe_root="${FRONTEND_ROOT:-.}"
+            if [ -z "${fe_root}" ] || [ "${fe_root}" = "." ]; then
+              echo "Makefile"
+            else
+              echo "${fe_root}/Makefile"
+            fi
+          }
+
+          _makefile_deploy_works() {
+            local mf="$(_makefile_deploy_path)"
+            if [ ! -f "${mf}" ]; then
+              return 1
+            fi
+            if [ "${mf}" = "Makefile" ]; then
+              make -n deploy >/dev/null 2>&1
+            else
+              make -n -C "$(dirname "${mf}")" deploy >/dev/null 2>&1
+            fi
+          }
+
+          _dockerfile_copy_hint() {
+            local ctx="${1:-.}"
+            local hints=()
+            [ -f "${ctx}/go.mod" ] && hints+=("go.mod + Go sources")
+            [ -f "${ctx}/package.json" ] && hints+=("package*.json")
+            [ -f "${ctx}/requirements.txt" ] && hints+=("requirements.txt")
+            [ -f "${ctx}/pom.xml" ] && hints+=("pom.xml + src/")
+            [ -f "${ctx}/server.js" ] && hints+=("server.js")
+            [ -f "${ctx}/index.html" ] && hints+=("index.html")
+            [ -d "${ctx}/lib" ] && hints+=("lib/")
+            [ -d "${ctx}/src" ] && hints+=("src/")
+            [ -d "${ctx}/static" ] && hints+=("static/")
+            if [ "${#hints[@]}" -eq 0 ]; then
+              echo "existing runtime files under ${ctx}/ (read repo — do not create new entrypoints)"
+            else
+              printf '%s' "${hints[*]}"
+            fi
+          }
+
+          _validate_dockerfile_gaps() {
+            local df="$1"
+            [ -f "${df}" ] || return 0
+            if _is_static_html_frontend && _root_dockerfile_is_nginx_static && ! _is_fullstack_model_b; then
+              add_scaffold_gap "${df}" "Remove nginx-only image — static HTML uses S3/CloudFront; API runtime Dockerfile only when backend/ exists"
+              return 0
+            fi
+            if ! grep -Eq '^[[:space:]]*HEALTHCHECK([[:space:]]|$)' "${df}"; then
+              add_scaffold_gap "${df}" "Add HEALTHCHECK for ${HEALTH_PATH} (e.g. wget/curl http://127.0.0.1:${PORT}${HEALTH_PATH})"
+            elif ! grep -F "${HEALTH_PATH}" "${df}" >/dev/null 2>&1; then
+              add_scaffold_gap "${df}" "HEALTHCHECK must probe ${HEALTH_PATH} on port ${PORT}"
+            fi
+            if ! _dockerfile_port_matches "${df}" "${PORT}"; then
+              add_scaffold_gap "${df}" "Set ENV PORT=${PORT} and EXPOSE ${PORT} (detected from repo)"
+            fi
+            if _dockerfile_pins_go "${df}"; then
+              add_scaffold_gap "${df}" "Use FROM golang:alpine + ENV GOTOOLCHAIN=auto (from go.mod); do not pin golang:1.x"
+            fi
+            if _dockerfile_pins_node "${df}"; then
+              add_scaffold_gap "${df}" "Use node base without pinned major (CI sets tag from .nvmrc/engines.node)"
+            fi
+            if _dockerfile_pins_python "${df}"; then
+              add_scaffold_gap "${df}" "Use python base without pinned tag (CI sets tag from pyproject/.python-version)"
+            fi
+            if _dockerfile_pins_java "${df}"; then
+              add_scaffold_gap "${df}" "Use eclipse-temurin without pinned JDK tag (CI sets tag from pom.xml/Gradle)"
+            fi
+            if _fullstack_bundle_build_context && [ "${df}" = "backend/Dockerfile" ]; then
+              if grep -qE '^[[:space:]]*COPY[[:space:]]+\.\./' "${df}" 2>/dev/null; then
+                add_scaffold_gap "${df}" "Remove COPY ../… — build context must be repo root (\`.\`). Use \`COPY frontend ./frontend\` and backend paths under \`backend/\` (not \`COPY ../frontend/dist\`)"
+              elif [ "${DOCKER_BUILD_CONTEXT}" = "backend" ]; then
+                add_scaffold_gap "${df}" "Use repo-root build context: \`docker build -f backend/Dockerfile .\` — COPY \`backend/\` runtime files and \`frontend/\` (whole folder; CI runs \`npm run build\` in frontend/ first when applicable)"
+              elif ! _dockerfile_bundles_frontend_paths "${df}"; then
+                add_scaffold_gap "${df}" "Bundle UI: add \`COPY frontend ./frontend\` (paths relative to repo root). CI builds \`frontend/\` before \`docker build\`"
+              elif ! grep -qE '^[[:space:]]*COPY[[:space:]]+backend/' "${df}" 2>/dev/null; then
+                add_scaffold_gap "${df}" "Use \`COPY backend/package*.json\` and \`COPY backend/dist\` — paths are relative to repo-root context (\`.\`), not \`backend/\` context"
+              fi
+            elif _fullstack_bundle_build_context && [ "${df}" = "Dockerfile" ] && _is_root_backend_frontend_folder_layout; then
+              _fe_copy="$(frontend_docker_copy_path)"
+              if grep -qE '^[[:space:]]*COPY[[:space:]]+backend/' "${df}" 2>/dev/null; then
+                add_scaffold_gap "${df}" "Backend is at repo root — use \`COPY go.mod\`, \`COPY cmd/\`, \`COPY internal/\` (no \`backend/\` prefix)"
+              elif ! _dockerfile_bundles_frontend_paths "${df}" && \
+                   ! grep -qiE 'AS[[:space:]]+frontend|frontend-build|frontend_build' "${df}" 2>/dev/null; then
+                add_scaffold_gap "${df}" "Bundle UI: multi-stage \`FROM node … AS frontend-build\` or \`COPY ${_fe_copy} ./${_fe_copy}\` — backend runtime lives at repo root (\`go.mod\`, \`cmd/\`, \`internal/\`)"
+              fi
+            elif [ "${df}" = "backend/Dockerfile" ] && [ "${DOCKER_BUILD_CONTEXT}" = "backend" ] && \
+                 grep -qE '^[[:space:]]*COPY[[:space:]]+backend/' "${df}" 2>/dev/null; then
+              add_scaffold_gap "${df}" "COPY paths must be relative to build context (backend/) — use COPY src ./src not COPY backend/src"
+            fi
+          }
+
+          _add_ecs_dockerfile_scaffold() {
+            local df="${DOCKERFILE_PATH:-Dockerfile}"
+            local ctx="${DOCKER_BUILD_CONTEXT:-.}"
+            if [ -z "${df}" ] || [ "${df}" = "null" ]; then
+              df="$(_expected_dockerfile)"
+              ctx="${BACKEND_ROOT:-.}"
+              if [ "${df}" = "backend/Dockerfile" ]; then
+                if _fullstack_bundle_build_context; then
+                  ctx="."
+                else
+                  ctx="backend"
+                fi
+              fi
+            fi
+            local copy_hint
+            copy_hint="$(_dockerfile_copy_hint "${ctx}")"
+            local runtime_hint
+            runtime_hint="$(_dockerfile_runtime_scaffold_hint)"
+            if [ ! -f "${df}" ]; then
+              if _fullstack_bundle_build_context && [ "${df}" = "backend/Dockerfile" ]; then
+                add_missing "${df}" "ECS image (build context \`.\`): ${runtime_hint}; WORKDIR /app; COPY backend runtime files (e.g. requirements.txt, app/); COPY frontend ./frontend; ENV PORT=${PORT}; EXPOSE ${PORT}; HEALTHCHECK ${HEALTH_PATH}; CMD from backend entrypoint — **do not** add application source"
+              elif _fullstack_bundle_build_context && [ "${df}" = "Dockerfile" ] && _is_root_backend_frontend_folder_layout; then
+                _fe_copy="$(frontend_docker_copy_path)"
+                add_missing "${df}" "ECS image (build context \`.\`): ${runtime_hint}; multi-stage \`FROM node … AS frontend-build\` + root backend COPY (\`go.mod\`, \`cmd/\`, \`internal/\`); COPY ${_fe_copy} or \`COPY --from=frontend-build …/dist\`; ENV PORT=${PORT}; EXPOSE ${PORT}; HEALTHCHECK ${HEALTH_PATH}; **no** \`backend/\` prefix"
+              else
+                add_missing "${df}" "ECS image (build context \`${ctx}\`): ${runtime_hint}; ENV PORT=${PORT}; EXPOSE ${PORT}; HEALTHCHECK ${HEALTH_PATH}; COPY ${copy_hint}; use existing start command from repo — **do not** add application source"
+              fi
+            else
+              _validate_dockerfile_gaps "${df}"
+            fi
+          }
+
+          _needs_ecs_dockerfile() {
+            [ "${HAS_BE}" = "true" ] && return 0
+            case "${PROJECT_TYPE}" in
+              *ecs*|go-server*|python-server*|java-springboot|react-bff-ecs|dotnet-api) return 0 ;;
+            esac
+            return 1
+          }
+
+          _needs_frontend_makefile() {
+            _is_fullstack_model_b && return 1
+            if _is_static_html_frontend && [ "${BACKEND_REQUIRED}" != "true" ] && [ "${HAS_BE}" != "true" ]; then
+              return 0
+            fi
+            local fe_root="${FRONTEND_ROOT:-.}"
+            if [ -n "${fe_root}" ] && [ "${fe_root}" != "." ] && [ -d "${fe_root}" ]; then
+              if [ "${HAS_BE}" = "true" ] && [ "${BACKEND_ROOT:-.}" != "." ] && [ "${BACKEND_ROOT}" != "${fe_root}" ]; then
+                return 0
+              fi
+              [ "${HAS_BE}" != "true" ] && return 0
+            fi
+            return 1
+          }
+
+          _check_makefile_scaffold() {
+            local mf fe_hint
+            mf="$(_makefile_deploy_path)"
+            fe_hint="${FRONTEND_ROOT:-.}"
+            if [ "${fe_hint}" = "." ] || [ -z "${fe_hint}" ]; then
+              fe_hint="repo root static assets (e.g. index.html or built dist/)"
+            else
+              fe_hint="${fe_hint}/ (frontend shell — sync build output or static files only)"
+            fi
+            if [ ! -f "${mf}" ]; then
+              add_missing "${mf}" "S3/CloudFront \`deploy\` target for ${fe_hint}; use \$(S3_BUCKET) and \$(CLOUDFRONT_DISTRIBUTION_ID) — no Docker/nginx for static frontend"
+            elif ! _makefile_deploy_works; then
+              add_scaffold_gap "${mf}" "Add \`deploy\` target: aws s3 sync/cp to s3://\$(S3_BUCKET)/ (CI sets S3_BUCKET and CLOUDFRONT_DISTRIBUTION_ID)"
+            fi
+          }
+
+          # Deploy-artifacts-only: Dockerfile (ECS) and/or Makefile (S3) — never application source.
+          if _needs_frontend_makefile; then
+            _check_makefile_scaffold
+          fi
+
+          if _needs_ecs_dockerfile; then
+            _add_ecs_dockerfile_scaffold
+          fi
+
+          {
+            echo "need_scaffold=${need_scaffold}"
+            echo "missing_count=${#MISSING[@]}"
+          } >> "${GITHUB_OUTPUT}"
+
+          _append_static_html_scaffold() {
+            if ! _is_static_html_frontend; then
+              return 0
+            fi
+            if [ "${BACKEND_REQUIRED}" != "true" ] && [ "${HAS_BE}" != "true" ]; then
+              {
+                echo ""
+                echo "## Static HTML site (S3/CloudFront — no Docker/nginx)"
+                echo ""
+                echo "Project type **${PROJECT_TYPE}** — deploy static files to S3/CloudFront. **Do not** add \`Dockerfile\`, \`nginx.conf\`, or container images for the HTML frontend."
+                echo ""
+                echo "1. Ensure **\`index.html\`** exists at the repo root (S3/CloudFront default document)."
+                if [ "${PROJECT_TYPE}" = "uploaded-html-site" ] || [ "${FRONTEND_TYPE}" = "uploaded-html-site" ]; then
+                  echo "2. Rename the primary uploaded \`.html\` file at the repo root to **\`index.html\`** if it is not already named that."
+                  echo "3. Add or update **\`Makefile\`** with a **\`deploy\`** target: \`aws s3 sync\` or \`aws s3 cp\` to \`s3://\$(S3_BUCKET)/\` (CI sets \`S3_BUCKET\` and \`CLOUDFRONT_DISTRIBUTION_ID\`)."
+                  echo ""
+                  echo "The workflow will also run an automated normalization commit on the Copilot PR before merge if rename was missed."
+                else
+                  echo "2. Add or update **\`Makefile\`** with a **\`deploy\`** target: \`aws s3 sync\` or \`aws s3 cp\` to \`s3://\$(S3_BUCKET)/\` (CI sets \`S3_BUCKET\` and \`CLOUDFRONT_DISTRIBUTION_ID\`)."
+                fi
+              }
+            elif _is_fullstack_model_b; then
+              {
+                echo ""
+                echo "## Fullstack (UI served by backend container — Option B)"
+                echo ""
+                echo "Detected **${FRONTEND_TYPE:-frontend}** at \`${FRONTEND_ROOT:-frontend}\` + **${PROJECT_TYPE}** backend — deploy **one ECS service** only."
+                if _is_root_backend_frontend_folder_layout; then
+                  echo "COPY repo-root backend files (\`go.mod\`, \`cmd/\`, \`internal/\`) and \`$(frontend_docker_copy_path)/\` (multi-stage node build or whole folder)."
+                elif _is_root_fullstack_layout; then
+                  echo "COPY existing static assets and server files from repo root into the image; serve UI from the API on the same origin."
+                else
+                  echo "Bundle built SPA assets in the backend image; serve UI from the API on the same origin."
+                fi
+                echo "**Do not** add S3 \`Makefile deploy\`, CloudFront-only hosting, nginx-only \`Dockerfile\`, or \`COPY ../frontend/dist\`."
+                if _is_go_backend && _backend_layout_is_root; then
+                  echo "Add **root \`Dockerfile\` only** (backend root is \`.\` — do **not** add \`backend/Dockerfile\`). Port **${PORT}**, health **${HEALTH_PATH}**."
+                elif _is_split_fullstack_layout; then
+                  echo "Add **\`backend/Dockerfile\`** with build context **repo root (\`.\`)** — not \`backend/\`."
+                  echo ""
+                  echo "\`\`\`bash"
+                  echo "cd frontend && npm ci && npm run build"
+                  echo "cd backend && npm ci && npm run build"
+                  echo "docker build -f backend/Dockerfile -t app ."
+                  echo "\`\`\`"
+                  echo ""
+                  echo "Example \`backend/Dockerfile\` (Node — adjust for Go/Python if needed):"
+                  echo ""
+                  echo "\`\`\`dockerfile"
+                  echo "FROM node:alpine"
+                  echo "WORKDIR /app"
+                  echo "COPY backend/package*.json ./"
+                  echo "RUN npm ci --omit=dev"
+                  echo "COPY backend/dist ./dist"
+                  echo "COPY frontend ./frontend"
+                  echo "ENV PORT=${PORT}"
+                  echo "EXPOSE ${PORT}"
+                  echo "HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \\"
+                  echo "  CMD wget -q --spider http://127.0.0.1:${PORT}${HEALTH_PATH} || exit 1"
+                  echo "CMD [\"npm\", \"run\", \"start\"]"
+                  echo "\`\`\`"
+                elif _is_root_fullstack_layout; then
+                  echo "Add **root \`${DOCKERFILE_PATH}\`** (context \`${DOCKER_BUILD_CONTEXT}\`) — port **${PORT}**, health **${HEALTH_PATH}**."
+                  echo "COPY existing files from repo root (e.g. \`server.js\`, \`index.html\`, \`lib/\`, \`package.json\`) — **not** \`frontend/dist\`."
+                  echo "Use existing static middleware in the server entrypoint — **do not** assume \`./dist/public\` unless the repo already serves from there."
+                else
+                  echo "Add \`${DOCKERFILE_PATH}\` (context \`${DOCKER_BUILD_CONTEXT}\`) with port **${PORT}** and health **${HEALTH_PATH}**."
+                fi
+              }
+            else
+              {
+                echo ""
+                echo "## Static HTML + backend (split deploy)"
+                echo ""
+                echo "HTML frontend: **S3/CloudFront** via \`$(_makefile_deploy_path)\` \`deploy\` target only."
+                echo "Backend/API: **\`${DOCKERFILE_PATH}\`** (context \`${DOCKER_BUILD_CONTEXT}\`) for ECS — port **${PORT}**, health **${HEALTH_PATH}**."
+                echo "**Do not** add nginx \`Dockerfile\` for static hosting or modify application source under \`frontend/\` / \`backend/\`."
+              }
+            fi
+          }
+
+          if [ "${need_scaffold}" != "true" ]; then
+            echo "No missing deployment files." > copilot-scaffold.md
+            _append_static_html_scaffold >> copilot-scaffold.md
+            exit 0
+          fi
+
+          {
+            echo "## Required: deployment files only (Dockerfile / Makefile)"
+            echo ""
+            echo "Analysis: **backend_required=${BACKEND_REQUIRED}**, **has_backend=${HAS_BE}** (reason: \`${BACKEND_REASON}\`, mode: \`${DEPLOYMENT_MODE}\`)."
+            echo ""
+            if [ "${SECRETS_MANAGER_REQUIRED}" = "true" ]; then
+              echo "**Add only the paths below.** COPY existing application files — **do not** modify application source, \`server/\`, or \`backend/src\`. Keep existing \`.env.example\` (placeholders only)."
+            else
+              echo "**Add only the paths below.** COPY existing application files — **do not** create or modify application source, \`.env.example\`, \`server/\`, or \`backend/src\`."
+            fi
+            echo ""
+            echo "| Path | What to add |"
+            echo "|------|-------------|"
+          } > /tmp/scaffold-section.md
+
+          for row in "${MISSING[@]}"; do
+            path="${row%%|*}"
+            note="${row#*|}"
+            printf '| `%s` | %s |\n' "${path}" "${note}" >> /tmp/scaffold-section.md
+          done
+
+          {
+            echo ""
+            echo "### Implementation rules"
+            echo ""
+            if [ "${SECRETS_MANAGER_REQUIRED}" = "true" ]; then
+              echo "- **Deploy artifacts only**: \`Dockerfile\` (ECS) and/or \`Makefile\` (S3). Do not change app source, \`server/\`, or \`backend/src\`. Keep existing \`.env.example\` (placeholders)."
+              echo "- **Secrets Manager**: required — keys from repo: \`${CONTAINER_SECRET_KEYS:-—}\` (infra seeds SM; do not commit real values)."
+            else
+              echo "- **Deploy artifacts only**: \`Dockerfile\` (ECS) and/or \`Makefile\` (S3 static frontend). **Never** add \`.env.example\`, \`server/\`, \`backend/src\`, or change existing app code."
+            fi
+            echo "- **Port**: Set \`ENV PORT=${PORT}\` and \`EXPOSE ${PORT}\` in Dockerfile (detected: ${PORT_SOURCE:-analyze})."
+            echo "- **Health**: \`HEALTHCHECK\` must probe \`${HEALTH_PATH}\` on port ${PORT} (detected: ${HEALTH_SOURCE:-analyze})."
+            if _fullstack_bundle_build_context && [ "${DOCKERFILE_PATH}" = "backend/Dockerfile" ]; then
+              echo "- **Dockerfile (split layout: frontend/ + backend/)**: \`${DOCKERFILE_PATH}\` with build context **\`.\`** (repo root). COPY \`backend/\` runtime files and \`frontend/\` (whole folder) — **never** \`COPY ../frontend/dist\`. CI builds \`frontend/\` before \`docker build -f backend/Dockerfile .\`."
+            elif _fullstack_bundle_build_context && _is_root_backend_frontend_folder_layout; then
+              echo "- **Dockerfile (root backend + $(frontend_docker_copy_path)/)**: root \`${DOCKERFILE_PATH}\` (context \`${DOCKER_BUILD_CONTEXT}\`). COPY repo-root backend (\`go.mod\`, \`cmd/\`, \`internal/\`) **and** \`$(frontend_docker_copy_path)/\` (multi-stage \`FROM node … AS frontend-build\` or \`COPY $(frontend_docker_copy_path) ./$(frontend_docker_copy_path)\`) — **never** \`backend/\` prefix."
+            elif _is_root_fullstack_layout; then
+              echo "- **Dockerfile (root colocated UI)**: \`${DOCKERFILE_PATH}\` (build context \`${DOCKER_BUILD_CONTEXT}\`). COPY existing repo-root files (e.g. \`server.js\`, \`index.html\`, \`lib/\`, \`package.json\`) — **not** \`frontend/dist\`. Use existing static middleware; do not assume \`./dist/public\` unless the repo already serves from there."
+            else
+              echo "- **Dockerfile**: \`${DOCKERFILE_PATH}\` (build context \`${DOCKER_BUILD_CONTEXT}\`, backend root \`${BACKEND_ROOT:-.}\`). COPY paths relative to build context — read existing \`package.json\` / \`go.mod\` / sources; use existing start command."
+            fi
+            echo "- **Makefile**: when listed, \`deploy\` syncs \`${FRONTEND_ROOT:-.}\` static assets to \`s3://\$(S3_BUCKET)/\` (CI sets \`S3_BUCKET\`, \`CLOUDFRONT_DISTRIBUTION_ID\`)."
+            if [ "${SECRETS_MANAGER_REQUIRED}" = "true" ]; then
+              echo "- **Secrets**: use Secrets Manager at deploy; \`.env.example\` is a template only."
+            else
+              echo "- **Secrets**: configure via ECS/Secrets Manager at deploy — do not commit credentials in \`.env.example\`."
+            fi
+            echo ""
+            echo "### Verify locally"
+            echo ""
+            echo "\`\`\`bash"
+            echo "# After adding Dockerfile:"
+            if _fullstack_bundle_build_context && [ "${DOCKERFILE_PATH}" = "backend/Dockerfile" ]; then
+              echo "cd frontend && npm ci && npm run build"
+              echo "cd backend && npm ci && npm run build"
+              echo "docker build -f backend/Dockerfile -t app ."
+            elif _fullstack_bundle_build_context && _is_root_backend_frontend_folder_layout; then
+              echo "docker build -f ${DOCKERFILE_PATH} -t app ${DOCKER_BUILD_CONTEXT}"
+            else
+              echo "docker build -f ${DOCKERFILE_PATH} -t app ${DOCKER_BUILD_CONTEXT}"
+            fi
+            echo "docker run --rm -p ${PORT}:${PORT} app"
+            echo "curl -sf http://localhost:${PORT}${HEALTH_PATH}"
+            echo "\`\`\`"
+          } >> /tmp/scaffold-section.md
+
+          cp /tmp/scaffold-section.md copilot-scaffold.md
+          _append_static_html_scaffold >> copilot-scaffold.md
+
+      - name: Create Copilot Issue
+        id: issue
+        if: steps.existing.outputs.exists != 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          script: |
+            const projectType = "${{ needs.analyze.outputs.project_type }}";
+            const frontendProjectType = "${{ needs.analyze.outputs.frontend_project_type }}";
+            const hasFe = "${{ needs.analyze.outputs.has_frontend }}";
+            const hasBe = "${{ needs.analyze.outputs.has_backend }}";
+            const repoShape = "${{ needs.analyze.outputs.repo_shape }}";
+
+            const backendRequired = "${{ needs.analyze.outputs.backend_required }}";
+            const backendConfidence = "${{ needs.analyze.outputs.backend_confidence }}";
+            const backendReason = "${{ needs.analyze.outputs.backend_reason }}";
+            const deploymentMode = "${{ needs.analyze.outputs.deployment_mode }}";
+
+            const port = "${{ needs.analyze.outputs.port }}" || "8074";
+            const healthPath = "${{ needs.analyze.outputs.health_check_path }}" || "/ping";
+            const portSource = "${{ needs.analyze.outputs.port_source }}" || "workflow-input";
+            const healthSource = "${{ needs.analyze.outputs.health_source }}" || "workflow-input";
+            const smRequired = "${{ needs.analyze.outputs.secrets_manager_required }}" || "false";
+            const smSource = "${{ needs.analyze.outputs.secrets_manager_source }}" || "none";
+            const smReason = "${{ needs.analyze.outputs.secrets_manager_reason }}" || "none";
+            const containerSecretKeys = "${{ needs.analyze.outputs.container_secret_keys }}" || "—";
+            const smOn = ["true", "True", "TRUE", "1", "yes", "Yes"].includes(smRequired);
+            const normRoot = (raw) => {
+              const v = (raw || "").trim();
+              if (!v || v === "null") return ".";
+              return v;
+            };
+            const backendRoot = normRoot("${{ needs.analyze.outputs.backend_root }}");
+            const dockerfilePathRaw = "${{ needs.analyze.outputs.dockerfile_path }}";
+            const dockerBuildContextRaw = "${{ needs.analyze.outputs.docker_build_context }}";
+            const dockerfilePath =
+              dockerfilePathRaw && dockerfilePathRaw !== "null"
+                ? dockerfilePathRaw
+                : "Dockerfile";
+            const dockerBuildContext =
+              dockerBuildContextRaw && dockerBuildContextRaw !== "null"
+                ? dockerBuildContextRaw
+                : ".";
+            const isGoBackend =
+              projectType === "go-server-ecs" || projectType === "go-serverless";
+            const isNodeBackend =
+              projectType === "node-server-ecs" ||
+              projectType === "react-bff-ecs" ||
+              projectType === "node-serverless" ||
+              projectType === "react";
+
+            const fs = require("fs");
+            const needScaffold = "${{ steps.scaffold.outputs.need_scaffold }}";
+            const scaffoldSection = fs.existsSync("copilot-scaffold.md")
+              ? fs.readFileSync("copilot-scaffold.md", "utf8")
+              : "_No scaffold scan output._";
+
+            const staticOnly = backendRequired !== "true" && hasBe !== "true";
+            const fullstackModelB = repoShape === "fullstack" && hasBe === "true";
+            const staticHtmlFrontend =
+              frontendProjectType === "uploaded-html-site" ||
+              frontendProjectType === "static-html-s3";
+            const staticHtmlSite =
+              !fullstackModelB &&
+              (projectType === "uploaded-html-site" || projectType === "static-html-s3");
+
+            const frontendRoot = normRoot("${{ needs.analyze.outputs.frontend_root }}");
+            const makefilePath =
+              frontendRoot === "." ? "Makefile" : `${frontendRoot}/Makefile`;
+
+            const splitFullstackBundle =
+              fullstackModelB &&
+              frontendRoot === "frontend" &&
+              (backendRoot === "backend" || backendRoot.startsWith("backend"));
+
+            const rootFullstackLayout =
+              fullstackModelB &&
+              !splitFullstackBundle &&
+              ((frontendRoot === "." && backendRoot === ".") ||
+                (staticHtmlFrontend && frontendRoot === ".") ||
+                (dockerfilePath === "Dockerfile" && dockerBuildContext === "."));
+
+            const frontendBundleLine = splitFullstackBundle
+              ? `- Frontend: \`${frontendProjectType}\` at \`${frontendRoot}\` — bundle the whole \`frontend/\` folder in the image (not S3).`
+              : rootFullstackLayout
+                ? `- Frontend: \`${frontendProjectType || "static-html"}\` at \`${frontendRoot}\` — COPY existing static assets from repo root (e.g. \`index.html\`) into the image — **not** S3, **not** \`frontend/dist\`.`
+                : frontendProjectType
+                  ? `- Frontend: \`${frontendProjectType}\` at \`${frontendRoot}\` — bundle built assets in the image (not S3).`
+                  : "";
+
+            const fullstackModelBSteps = splitFullstackBundle
+              ? [
+                  `1. Add or fix **only** \`backend/Dockerfile\`. Build context is **repo root (\`.\`)**: \`docker build -f backend/Dockerfile .\`.`,
+                  "2. Use **prefixed COPY paths** (never `COPY ../frontend/dist`):",
+                  "   - `COPY backend/package*.json ./`",
+                  "   - `RUN npm ci --omit=dev`",
+                  "   - `COPY backend/dist ./dist`",
+                  "   - `COPY frontend ./frontend`",
+                  "3. CI runs `npm run build` in `frontend/` (when applicable) before `docker build`.",
+                  "4. **Do not** add `Makefile` for the UI shell.",
+                  `5. In Dockerfile only: \`ENV PORT=${port}\`, \`EXPOSE ${port}\`, \`HEALTHCHECK\` probing **${healthPath}**.`,
+                  "6. **Do not** add `server/`, `.env.example`, or new application modules. Minimal static-file middleware in the existing server entrypoint is OK if required to serve `./dist/public`.",
+                ].join("\n")
+              : rootFullstackLayout
+                ? [
+                    `1. Add **only** \`${dockerfilePath}\` (context \`${dockerBuildContext}\`). **Do not** add \`Makefile\` for the UI shell.`,
+                    "2. **COPY** existing application files from repo root into the image (read repo — e.g. `server.js`, `index.html`, `lib/`, `package.json`) — do not create new source files. **No** `frontend/dist` build unless `package.json` defines a real build step.",
+                    `3. In Dockerfile only: \`ENV PORT=${port}\`, \`EXPOSE ${port}\`, \`HEALTHCHECK\` probing **${healthPath}**.`,
+                    "4. **Do not** add `server/`, `.env.example`, or new application modules. Use existing static middleware in the server entrypoint — **do not** assume `./dist/public` unless the repo already serves from there.",
+                  ].join("\n")
+                : [
+                    `1. Add **only** \`${dockerfilePath}\` (context \`${dockerBuildContext}\`). **Do not** add \`Makefile\` for the UI shell.`,
+                    "2. **COPY** existing static HTML / built assets from the repo into the image — do not create new source files.",
+                    `3. In Dockerfile only: \`ENV PORT=${port}\`, \`EXPOSE ${port}\`, \`HEALTHCHECK\` probing **${healthPath}**.`,
+                    "4. **Do not** add `server/`, `.env.example`, or new application modules. Minimal static-file middleware in the existing server entrypoint is OK if required to serve static assets from paths the repo already uses.",
+                  ].join("\n");
+
+            const fullstackModelBTask = fullstackModelB
+              ? [
+                  "### Your task (fullstack — backend serves UI, Option B)",
+                  "",
+                  `Deploy as **${projectType}** on ECS — one container serves both UI and API.`,
+                  frontendBundleLine,
+                  fullstackModelBSteps,
+                  "",
+                ]
+                  .filter((line) => line.length > 0)
+                  .join("\n")
+              : "";
+
+            const staticHtmlTask = staticHtmlSite
+              ? staticOnly
+                ? [
+                    "### Your task (static HTML → S3/CloudFront)",
+                    "",
+                    "1. **Do not** add `Dockerfile`, `nginx.conf`, or ECS containers.",
+                    `2. Add or update **\`${makefilePath}\`** with a **\`deploy\`** target (\`aws s3 sync\`/\`cp\` to \`s3://$(S3_BUCKET)/\`).`,
+                    "3. **Do not** modify HTML/JS/CSS application files.",
+                    "",
+                  ]
+                    .filter((line) => line.length > 0)
+                    .join("\n")
+                : [
+                    "### Your task (static HTML + backend)",
+                    "",
+                    `1. Frontend: add **\`${makefilePath}\`** with **\`deploy\`** (S3/CloudFront) — no nginx Dockerfile.`,
+                    `2. Backend: add **only** \`${dockerfilePath}\` (context \`${dockerBuildContext}\`) — port **${port}**, health **${healthPath}** in Dockerfile.`,
+                    "3. **Do not** add `server/`, `backend/src`, `.env.example`, or modify existing app source.",
+                    "",
+                  ]
+                    .filter((line) => line.length > 0)
+                    .join("\n")
+              : "";
+
+            const baseBranch = "${{ env.EFFECTIVE_BASE_BRANCH }}";
+
+            const body = [
+              "## Copilot Deployment Task",
+              "",
+              `**Target branch:** Open your pull request against \`${baseBranch}\` (not \`dev\` or the repo default unless that is the target).`,
+              "",
+              "### Repository Analysis",
+              "",
+              `- Project type: \`${projectType}\``,
+              frontendProjectType ? `- Frontend shell: \`${frontendProjectType}\`` : "",
+              `- Repo layout: \`${repoShape}\``,
+              `- Frontend detected: ${hasFe}`,
+              `- Backend code detected: ${hasBe}`,
+              `- Backend runtime dependency: ${backendRequired}`,
+              `- Backend confidence: ${backendConfidence}`,
+              `- Backend reason: ${backendReason}`,
+              `- Deployment mode: ${deploymentMode}`,
+              `- Backend root: \`${backendRoot}\``,
+              `- Frontend root: \`${frontendRoot}\``,
+              `- Docker build: \`${dockerfilePath}\` (context: \`${dockerBuildContext}\`)`,
+              `- Port / health (from repo, beats workflow defaults): **${port}** / **${healthPath}**`,
+              `- Port / health source: **${portSource}** / **${healthSource}**`,
+              `- Secrets Manager required: **${smRequired}** (\`${smSource}\`: \`${smReason}\`)`,
+              `- ECS secret keys (from repo): \`${containerSecretKeys}\``,
+              `- Runtimes (from repo — CI patches Dockerfile \`FROM\` at deploy): Go **${{ needs.analyze.outputs.go_version || '—' }}** (\`${{ needs.analyze.outputs.go_toolchain || '—' }}\`), Node **${{ needs.analyze.outputs.node_version || '—' }}**, Python **${{ needs.analyze.outputs.python_version || '—' }}**, Java **${{ needs.analyze.outputs.java_version || '—' }}**`,
+              `- Do not hardcode stale image tags (\`golang:1.23\`, \`node:18\`, etc.) — use \`golang:alpine\` + \`GOTOOLCHAIN=auto\` or let CI set tags from manifests`,
+              `- Copilot: read existing files under \`${backendRoot || "."}\` and \`${frontendRoot}\` — add **only** \`${dockerfilePath}\` and/or \`${makefilePath}\`. Put port **${port}** and health **${healthPath}** in the Dockerfile only.`,
+              "",
+              needScaffold === "true"
+                ? scaffoldSection
+                : "### Scaffold",
+              "",
+              staticHtmlTask ||
+              fullstackModelBTask ||
+              (needScaffold === "true"
+                ? [
+                    "### Your task",
+                    "",
+                    `Open a PR targeting \`${baseBranch}\` that adds **only** the deployment files listed above (\`Dockerfile\` and/or \`Makefile\`).`,
+                    "COPY existing application files from the repo. **Do not** add `.env.example`, `server/`, `backend/src`, or modify application source.",
+                    "",
+                  ].join("\n")
+                : staticOnly
+                  ? [
+                      "### Your task",
+                      "",
+                      "Frontend-static repo — ensure S3/CloudFront deploy readiness (`Makefile` **deploy** target). **Do not** add Dockerfile or ECS.",
+                      "",
+                    ].join("\n")
+                  : [
+                      "### Your task",
+                      "",
+                      "Deployment files appear present — verify Dockerfile `EXPOSE`, `ENV PORT`, and `HEALTHCHECK` match detected port/health.",
+                      "",
+                    ].join("\n")),
+              "## Rules",
+              "",
+              "- Do **not** delete `.github/workflows/aws-deployment-startergy.yml` or `.github/workflows/orchestrator.yml`.",
+              "- Do **not** add unrelated GitHub Actions workflows.",
+              "- Do **not** commit real secrets — configure via ECS/Secrets Manager at deploy time.",
+              smOn
+                ? "- **Secrets Manager**: keep existing `.env.example` / secrets JSON templates with placeholders only — do not add real credentials."
+                : "- Do **not** add `.env.example` unless the repo already has one.",
+              "- Do **not** add or modify application source, `server/`, or `backend/src`.",
+              staticOnly
+                ? "- Static HTML: S3/CloudFront + `Makefile` **deploy** only. **No** Dockerfile or ECS."
+                : fullstackModelB
+                  ? splitFullstackBundle
+                    ? "- Fullstack (split `frontend/` + `backend/`): **one** ECS image — `docker build -f backend/Dockerfile .` with `COPY frontend ./frontend` — **No** S3 Makefile."
+                    : rootFullstackLayout
+                      ? "- Fullstack (repo root): **one** ECS image — root `Dockerfile` (context `.`). COPY repo-root files (`index.html`, `server.js`, `lib/`, etc.) — **not** `frontend/dist`. **No** S3 Makefile."
+                      : "- Fullstack (Option B): **one** ECS image — backend serves UI. **No** S3 Makefile."
+                  : "- Split layout (`frontend/` + `backend/`): `Makefile` for frontend S3 deploy + `Dockerfile` for backend ECS.",
+            ].join("\n");
+
+            const title =
+              needScaffold === "true"
+                ? "[Copilot] Add missing deployment files (Dockerfile / Makefile)"
+                : "[Copilot] AWS Deployment Strategy";
+
+            const issue = await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body: body.trim(),
+              labels: [
+                "aws-deployment-strategy",
+                "copilot"
+              ]
+            });
+
+            core.setOutput("number", issue.data.number);
+
+      - name: Verify GH_PAT for Copilot assignment
+        run: |
+          if [ -z "${{ secrets.GH_PAT }}" ]; then
+            echo "::warning::GH_PAT secret is not set — Copilot agent assignment usually fails with GITHUB_TOKEN (HTTP 403). Add a PAT with repo + issues scope as repository secret GH_PAT."
+          else
+            echo "GH_PAT is configured — Copilot agent assignment should succeed."
+          fi
+
+      - name: Assign Copilot and merge PR
+        id: assign
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ env.EFFECTIVE_BASE_BRANCH }}
+          EXISTING_ISSUE_NUMBER: ${{ steps.issue.outputs.number || steps.existing.outputs.issue_number }}
+          ISSUE_WAS_REUSED: ${{ steps.existing.outputs.exists == 'true' && 'true' || 'false' }}
+          ISSUE_LABELS: "aws-deployment-strategy,copilot"
+          SKIP_MERGE: "false"
+          NORMALIZE_UPLOADED_HTML: ${{ needs.analyze.outputs.project_type == 'uploaded-html-site' && 'true' || 'false' }}
+          AGENT_REASSIGN_DELAY_SECONDS: "30"
+          AGENT_STARTUP_RETRY_MAX: "2"
+          AGENT_STARTUP_MONITOR_SECONDS: "300"
+        run: |
+          chmod +x .github/scripts/copilot-issue.sh .github/scripts/normalize-uploaded-html-index.sh
+          .github/scripts/copilot-issue.sh
+
+      - name: Close issue after merge
+        if: steps.assign.outputs.pr_merged == 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const issueNumber = parseInt(
+              '${{ steps.issue.outputs.number || steps.existing.outputs.issue_number }}',
+              10
+            );
+
+            const prNumber = '${{ steps.assign.outputs.pr_number }}';
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body: `## ✅ Deployment Files Merged
+
+            Copilot PR #${prNumber} has been merged. Closing this task.`
+            });
+
+            await github.rest.issues.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              state: 'closed',
+              state_reason: 'completed'
+            });
+
+      - name: Final Summary
+        if: always()
+        run: |
+          {
+            echo "## AWS Strategy Result"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Project type | \`${{ needs.analyze.outputs.project_type }}\` |"
+            echo "| Repo shape | \`${{ needs.analyze.outputs.repo_shape }}\` |"
+            echo "| Deployment mode | \`${{ needs.analyze.outputs.deployment_mode }}\` |"
+            echo "| Backend code in repo | ${{ needs.analyze.outputs.has_backend }} |"
+            echo "| Backend dependency (signals) | ${{ needs.analyze.outputs.backend_required }} |"
+            echo "| Backend confidence | ${{ needs.analyze.outputs.backend_confidence }} |"
+            echo "| Backend reason | ${{ needs.analyze.outputs.backend_reason }} |"
+            echo "| Copilot PR merged | \`${{ steps.assign.outputs.pr_merged }}\` |"
+            echo "| Copilot startup gave up | \`${{ steps.assign.outputs.copilot_startup_gave_up }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+  claude-fallback:
+    name: Claude Fallback (deploy config)
+    needs: [analyze, create-issue]
+
+    if: >-
+      ${{ always() &&
+          needs.analyze.result == 'success' &&
+          needs.create-issue.result == 'success' &&
+          needs.create-issue.outputs.pr_merged == 'false' &&
+          inputs.enable-claude-fallback != false }}
+
+    runs-on: ubuntu-latest
+
+    env:
+      EFFECTIVE_BASE_BRANCH: ${{ inputs.base-branch || github.ref_name }}
+
+    permissions:
+      contents: write
+      issues: write
+
+    steps:
+      - name: Note fallback on Copilot issue
+        if: needs.create-issue.outputs.issue_number != ''
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          script: |
+            const n = parseInt('${{ needs.create-issue.outputs.issue_number }}', 10);
+            if (!n) return;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: n,
+              body: [
+                '## Claude CLI fallback',
+                '',
+                'Copilot did not open or merge a deployment PR (startup retries exhausted or timed out).',
+                'Running **Claude CLI** to generate Dockerfile/Makefile on branch `' +
+                  '${{ env.EFFECTIVE_BASE_BRANCH }}' + '`.',
+                '',
+                '| Signal | Value |',
+                '|--------|-------|',
+                `| copilot_status | \`${{ needs.create-issue.outputs.copilot_status }}\` |`,
+                `| startup_gave_up | \`${{ needs.create-issue.outputs.copilot_startup_gave_up }}\` |`,
+              ].join('\n'),
+            });
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.EFFECTIVE_BASE_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Detect missing deployment files
+        id: scaffold
+        shell: bash
+        env:
+          PROJECT_TYPE: ${{ needs.analyze.outputs.project_type }}
+          FRONTEND_TYPE: ${{ needs.analyze.outputs.frontend_project_type }}
+          REPO_SHAPE: ${{ needs.analyze.outputs.repo_shape }}
+          HAS_BE: ${{ needs.analyze.outputs.has_backend }}
+          BACKEND_REQUIRED: ${{ needs.analyze.outputs.backend_required }}
+          BACKEND_REASON: ${{ needs.analyze.outputs.backend_reason }}
+          DEPLOYMENT_MODE: ${{ needs.analyze.outputs.deployment_mode }}
+          FULLSTACK_LAYOUT: ${{ needs.analyze.outputs.fullstack_layout }}
+          PORT: ${{ needs.analyze.outputs.port }}
+          HEALTH_PATH: ${{ needs.analyze.outputs.health_check_path }}
+          PORT_SOURCE: ${{ needs.analyze.outputs.port_source }}
+          HEALTH_SOURCE: ${{ needs.analyze.outputs.health_source }}
+          SECRETS_MANAGER_REQUIRED: ${{ needs.analyze.outputs.secrets_manager_required }}
+          CONTAINER_SECRET_KEYS: ${{ needs.analyze.outputs.container_secret_keys }}
+          BACKEND_ROOT: ${{ needs.analyze.outputs.backend_root }}
+          FRONTEND_ROOT: ${{ needs.analyze.outputs.frontend_root }}
+        run: |
+          chmod +x .github/scripts/build-deploy-scaffold.sh
+          bash .github/scripts/build-deploy-scaffold.sh
+
+      - name: Verify ANTHROPIC_API_KEY
+        run: |
+          if [ -z "${{ secrets.ANTHROPIC_API_KEY }}" ]; then
+            echo "::error::ANTHROPIC_API_KEY secret is not set — required for Claude fallback."
+            exit 1
+          fi
+          echo "ANTHROPIC_API_KEY is configured."
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Claude CLI
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Generate deploy config with Claude
+        id: claude
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ env.EFFECTIVE_BASE_BRANCH }}
+          SCAFFOLD_FILE: deploy-scaffold.md
+          NORMALIZE_UPLOADED_HTML: ${{ needs.analyze.outputs.project_type == 'uploaded-html-site' && 'true' || 'false' }}
+          PROJECT_TYPE: ${{ needs.analyze.outputs.project_type }}
+          FRONTEND_PROJECT_TYPE: ${{ needs.analyze.outputs.frontend_project_type }}
+          REPO_SHAPE: ${{ needs.analyze.outputs.repo_shape }}
+          HAS_FRONTEND: ${{ needs.analyze.outputs.has_frontend }}
+          HAS_BACKEND: ${{ needs.analyze.outputs.has_backend }}
+          BACKEND_REQUIRED: ${{ needs.analyze.outputs.backend_required }}
+          DEPLOYMENT_MODE: ${{ needs.analyze.outputs.deployment_mode }}
+          FULLSTACK_LAYOUT: ${{ needs.analyze.outputs.fullstack_layout }}
+          BACKEND_ROOT: ${{ needs.analyze.outputs.backend_root }}
+          FRONTEND_ROOT: ${{ needs.analyze.outputs.frontend_root }}
+          DOCKERFILE_PATH: ${{ needs.analyze.outputs.dockerfile_path }}
+          DOCKER_BUILD_CONTEXT: ${{ needs.analyze.outputs.docker_build_context }}
+          PORT: ${{ needs.analyze.outputs.port }}
+          HEALTH_CHECK_PATH: ${{ needs.analyze.outputs.health_check_path }}
+          SECRETS_MANAGER_REQUIRED: ${{ needs.analyze.outputs.secrets_manager_required }}
+          CONTAINER_SECRET_KEYS: ${{ needs.analyze.outputs.container_secret_keys }}
+          CLAUDE_MAX_RETRIES: "2"
+          AWS_REGION: ${{ vars.AWS_REGION || secrets.AWS_REGION || 'us-west-1' }}
+          AWS_ACCOUNT: ${{ secrets.AWS_ACCOUNT_ID || '' }}
+        run: |
+          chmod +x .github/scripts/claude-deploy-config.sh \
+            .github/scripts/normalize-uploaded-html-index.sh
+          .github/scripts/claude-deploy-config.sh
+
+      - name: Close Copilot issue after Claude fallback
+        if: >-
+          needs.create-issue.outputs.issue_number != '' &&
+          (steps.claude.outputs.claude_status == 'success' ||
+           steps.claude.outputs.claude_status == 'no-changes')
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const n = parseInt('${{ needs.create-issue.outputs.issue_number }}', 10);
+            if (!n) return;
+            const status = '${{ steps.claude.outputs.claude_status }}';
+            const branch = '${{ env.EFFECTIVE_BASE_BRANCH }}';
+            const body = status === 'success'
+              ? `## Deploy config via Claude CLI\n\nClaude fallback committed deploy files to \`${branch}\` (commit \`${{ steps.claude.outputs.commit_sha }}\`). Closing this Copilot task.`
+              : `## Deploy config via Claude CLI\n\nDeploy files are already present on \`${branch}\` (Claude fallback: no new changes). Closing this Copilot task.`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: n,
+              body,
+            });
+            await github.rest.issues.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: n,
+              state: 'closed',
+              state_reason: 'completed',
+            });
+
+      - name: Fallback summary
+        if: always()
+        run: |
+          {
+            echo "## Claude fallback result"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Copilot PR merged | \`${{ needs.create-issue.outputs.pr_merged }}\` |"
+            echo "| Copilot startup gave up | \`${{ needs.create-issue.outputs.copilot_startup_gave_up }}\` |"
+            echo "| Claude status | \`${{ steps.claude.outputs.claude_status }}\` |"
+            echo "| Files changed | \`${{ steps.claude.outputs.files_changed }}\` |"
+            echo "| Commit | \`${{ steps.claude.outputs.commit_sha }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

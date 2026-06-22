@@ -1,0 +1,1176 @@
+name: Authentication Security Audit
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Detects missing authentication on backend endpoints (runtime probe + code
+# scan) and missing auth guards on frontend routes (code scan).
+# If any gaps are found, creates ONE GitHub issue with full implementation
+# instructions for both backend and frontend, assigned to Copilot.
+#
+# Runs on a weekly schedule OR manually via workflow_dispatch.
+# Skips issue creation if an open auth-audit issue already exists.
+# ──────────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_call:
+    inputs:
+      config-api-url:
+        required: true
+        type: string
+      server-url:
+        required: false
+        type: string
+        default: ""
+      endpoints:
+        required: false
+        type: string
+        default: "/api/users,/api/admin,/api/profile,/api/data,/api/settings"
+      backend-tech:
+        required: false
+        type: string
+        default: "auto-detect"
+      frontend-tech:
+        required: false
+        type: string
+        default: "auto-detect"
+      auth-type:
+        required: false
+        type: string
+        default: "JWT"
+
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  audit:
+    name: "Auth Audit"
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── Fetch auth endpoint + JWT signature from config API ──────────────────
+      - name: Fetch auth config from API
+        id: config
+        env:
+          CONFIG_API_URL: ${{ inputs.config-api-url }}
+          CONFIG_API_KEY: ${{ secrets.CONFIG_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$CONFIG_API_URL" ]; then
+            echo "::error::config-api-url is required but was not provided."
+            exit 1
+          fi
+
+          AUTH_HEADER=""
+          [ -n "${CONFIG_API_KEY:-}" ] && AUTH_HEADER="-H \"Authorization: Bearer ${CONFIG_API_KEY}\""
+
+          echo "Calling config API: $CONFIG_API_URL"
+          RESPONSE=$(eval curl -sf \
+            -H "Accept: application/json" \
+            $AUTH_HEADER \
+            --max-time 15 \
+            "\"${CONFIG_API_URL}\"") || {
+            echo "::error::Config API call failed — check CONFIG_API_URL and CONFIG_API_KEY."
+            exit 1
+          }
+
+          if [ -z "$RESPONSE" ]; then
+            echo "::error::Config API returned an empty response."
+            exit 1
+          fi
+
+          AUTH_EP=$(echo "$RESPONSE" | jq -r '.auth_endpoint // .authEndpoint // .endpoint // empty')
+          JWT_SIG=$(echo "$RESPONSE" | jq -r '.jwt_signature // .jwtSecret // .secret // empty')
+
+          if [ -z "$AUTH_EP" ]; then
+            echo "::error::auth_endpoint is missing from the API response. Response: $RESPONSE"
+            exit 1
+          fi
+
+          if [ -z "$JWT_SIG" ]; then
+            echo "::error::jwt_signature is missing from the API response. Response: $RESPONSE"
+            exit 1
+          fi
+
+          # Derive probe base URL from auth endpoint (scheme + host)
+          SERVER_URL=$(echo "$AUTH_EP" | grep -oE '^https?://[^/]+')
+
+          echo "::add-mask::$JWT_SIG"
+
+          echo "auth_endpoint=$AUTH_EP" >> "$GITHUB_OUTPUT"
+          echo "jwt_signature=$JWT_SIG" >> "$GITHUB_OUTPUT"
+          echo "source=config API" >> "$GITHUB_OUTPUT"
+          echo "server_url=$SERVER_URL" >> "$GITHUB_OUTPUT"
+          echo "Fetched auth_endpoint : $AUTH_EP"
+          echo "Derived server_url    : $SERVER_URL"
+          echo "JWT signature         : ***masked***"
+
+      # ── Checkout ───────────────────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ── Auto-detect tech stack ─────────────────────────────────────────────
+      - name: Detect tech stack
+        id: stack
+        run: |
+          BE="${{ inputs.backend-tech }}"
+          FE="${{ inputs.frontend-tech }}"
+
+          if [ "$BE" = "auto-detect" ] || [ -z "$BE" ]; then
+            if [ -f "go.mod" ];                    then BE="golang-gin"
+            elif [ -f "pom.xml" ];                 then BE="java-spring"
+            elif [ -f "requirements.txt" ] || [ -f "pyproject.toml" ]; then
+              grep -qiE "fastapi|starlette" requirements.txt pyproject.toml 2>/dev/null \
+                && BE="python-fastapi" || BE="python-django"
+            elif [ -f "package.json" ]; then
+              grep -qiE '"express"' package.json && BE="nodejs-express" || BE="nodejs-express"
+            else
+              BE="nodejs-express"
+            fi
+          fi
+
+          if [ "$FE" = "auto-detect" ] || [ -z "$FE" ]; then
+            if [ -f "angular.json" ];              then FE="angular"
+            elif [ -f "next.config.js" ] || [ -f "next.config.ts" ]; then FE="nextjs"
+            elif grep -qiE '"vue"' package.json 2>/dev/null; then FE="vue"
+            elif grep -qiE '"react"' package.json 2>/dev/null; then FE="react"
+            else FE="react"
+            fi
+          fi
+
+          AUTH="${{ inputs.auth-type }}"
+          [ -z "$AUTH" ] && AUTH="JWT"
+
+          echo "backend=$BE"  >> "$GITHUB_OUTPUT"
+          echo "frontend=$FE" >> "$GITHUB_OUTPUT"
+          echo "auth=$AUTH"   >> "$GITHUB_OUTPUT"
+          echo "Detected — backend: $BE | frontend: $FE | auth: $AUTH"
+
+      # ── Runtime probe: hit endpoints without auth ──────────────────────────
+      - name: Probe backend endpoints without authentication
+        id: probe
+        if: steps.config.outputs.server_url != '' || inputs.server-url != ''
+        env:
+          SERVER_URL:    ${{ steps.config.outputs.server_url || inputs.server-url }}
+          ENDPOINTS:     ${{ inputs.endpoints }}
+          JWT_SIGNATURE: ${{ steps.config.outputs.jwt_signature }}
+        run: |
+          set -euo pipefail
+
+          IFS=',' read -ra EP_LIST <<< "${ENDPOINTS:-/api/users,/api/admin,/api/profile,/api/data}"
+
+          UNPROTECTED=""
+          PROTECTED=""
+          ERRORS=""
+
+          for EP in "${EP_LIST[@]}"; do
+            EP=$(echo "$EP" | xargs)
+            FULL_URL="${SERVER_URL}${EP}"
+
+            # Health/ping endpoints are intentionally public — skip unprotected check
+            if echo "$EP" | grep -qiE '^/?(health|healthz|ping|ready|liveness|readiness)(/.*)?$'; then
+              echo "  [PUBLIC] ${FULL_URL} — health endpoint (expected public, skipped)"
+              continue
+            fi
+
+            # Probe without any auth header
+            HTTP_STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+              --max-time 10 \
+              -H "Accept: application/json" \
+              "${FULL_URL}" 2>/dev/null || echo "000")
+
+            echo "  ${FULL_URL} → HTTP ${HTTP_STATUS}"
+
+            if [[ "$HTTP_STATUS" =~ ^(200|201|204)$ ]]; then
+              # Accessible without auth — flagged
+              UNPROTECTED="${UNPROTECTED}\n- \`${EP}\` returned **HTTP ${HTTP_STATUS}** without any credentials"
+            elif [[ "$HTTP_STATUS" =~ ^(401|403)$ ]]; then
+              PROTECTED="${PROTECTED}\n- \`${EP}\` → HTTP ${HTTP_STATUS} ✅"
+            elif [ "$HTTP_STATUS" = "000" ]; then
+              ERRORS="${ERRORS}\n- \`${EP}\` → unreachable / timeout"
+            else
+              ERRORS="${ERRORS}\n- \`${EP}\` → HTTP ${HTTP_STATUS} (unexpected)"
+            fi
+          done
+
+          # ── Also probe WITH a signed test JWT (if signature was provided) ───
+          SIGNED_PROBE=""
+          if [ -n "$JWT_SIGNATURE" ]; then
+            echo ""
+            echo "Generating signed test JWT to probe authorized access..."
+
+            # Build a minimal HS256 JWT using pure bash + openssl
+            # Header: {"alg":"HS256","typ":"JWT"}
+            HEADER=$(echo -n '{"alg":"HS256","typ":"JWT"}' | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+            # Payload: valid for 5 minutes
+            EXP=$(( $(date +%s) + 300 ))
+            PAYLOAD=$(echo -n "{\"sub\":\"audit-probe\",\"iat\":$(date +%s),\"exp\":${EXP}}" \
+              | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+            # Signature
+            SIG=$(echo -n "${HEADER}.${PAYLOAD}" \
+              | openssl dgst -sha256 -hmac "$JWT_SIGNATURE" -binary \
+              | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+            TEST_JWT="${HEADER}.${PAYLOAD}.${SIG}"
+
+            for EP in "${EP_LIST[@]}"; do
+              EP=$(echo "$EP" | xargs)
+              FULL_URL="${SERVER_URL}${EP}"
+              STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+                --max-time 10 \
+                -H "Accept: application/json" \
+                -H "Authorization: Bearer ${TEST_JWT}" \
+                "${FULL_URL}" 2>/dev/null || echo "000")
+              echo "  [WITH auth] ${FULL_URL} → HTTP ${STATUS}"
+              SIGNED_PROBE="${SIGNED_PROBE}\n- \`${EP}\` returned **HTTP ${STATUS}** with valid JWT"
+            done
+          fi
+
+          {
+            echo "unprotected<<PROBE_EOF"
+            printf "%b\n" "$UNPROTECTED"
+            echo "PROBE_EOF"
+
+            echo "protected<<PROT_EOF"
+            printf "%b\n" "$PROTECTED"
+            echo "PROT_EOF"
+
+            echo "errors<<ERR_EOF"
+            printf "%b\n" "$ERRORS"
+            echo "ERR_EOF"
+
+            echo "signed_probe<<SIGNED_EOF"
+            printf "%b\n" "$SIGNED_PROBE"
+            echo "SIGNED_EOF"
+
+            echo "has_unprotected=$([ -n "$UNPROTECTED" ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
+      # ── Code scan: backend routes missing auth middleware ──────────────────
+      - name: Scan backend code for routes without auth
+        id: scan-backend
+        env:
+          BACKEND: ${{ steps.stack.outputs.backend }}
+        run: |
+          set -euo pipefail
+
+          FINDINGS=""
+
+          case "$BACKEND" in
+
+            nodejs-express)
+              # Routes that don't pass through an auth middleware before the handler
+              MATCHES=$(grep -rn \
+                --include="*.js" --include="*.ts" --include="*.mjs" \
+                -E "router\.(get|post|put|delete|patch|all)\s*\(" . \
+                | grep -vE "authenticate|authMiddleware|verifyToken|isAuth|requireAuth|passport\.authenticate|jwtAuth|tokenAuth|checkAuth|protect|guard" \
+                | grep -vE "^\s*//" \
+                | head -40 || true)
+              ;;
+
+            golang-gin)
+              MATCHES=$(grep -rn \
+                --include="*.go" \
+                -E "\.(GET|POST|PUT|DELETE|PATCH|Any)\s*\(" . \
+                | grep -vE "AuthMiddleware|JWTMiddleware|authRequired|authenticate|TokenAuth|AuthRequired|RequireAuth|middleware\.Auth" \
+                | grep -vE "^\s*//" \
+                | head -40 || true)
+              ;;
+
+            python-fastapi)
+              MATCHES=$(grep -rn \
+                --include="*.py" \
+                -E "@(app|router)\.(get|post|put|delete|patch)\(" . \
+                | grep -vE "Depends|Security|oauth2_scheme|get_current_user|verify_token|require_auth|authenticated_user" \
+                | grep -vE "^\s*#" \
+                | head -40 || true)
+              ;;
+
+            python-django)
+              # Views without @login_required or LoginRequiredMixin
+              MATCHES=$(grep -rn \
+                --include="*.py" \
+                -E "def (get|post|put|delete|patch)|class \w+View" . \
+                | grep -vE "login_required|LoginRequiredMixin|IsAuthenticated|permission_classes|@require_http_methods" \
+                | grep -vE "^\s*#" \
+                | head -40 || true)
+              ;;
+
+            java-spring)
+              MATCHES=$(grep -rn \
+                --include="*.java" \
+                -E "@(GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|RequestMapping)" . \
+                | grep -vE "@PreAuthorize|@Secured|@RolesAllowed|hasRole|authenticated\(\)|isAuthenticated" \
+                | grep -vE "^\s*//" \
+                | head -40 || true)
+              ;;
+
+            *)
+              MATCHES=""
+              ;;
+          esac
+
+          if [ -n "$MATCHES" ]; then
+            # Format as markdown code lines
+            FINDINGS=$(echo "$MATCHES" | awk '{print "- `" $0 "`"}' | head -30)
+          fi
+
+          {
+            echo "findings<<BACKEND_EOF"
+            echo "$FINDINGS"
+            echo "BACKEND_EOF"
+            echo "has_findings=$([ -n "$FINDINGS" ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
+      # ── Code scan: frontend routes missing auth guards ─────────────────────
+      - name: Scan frontend code for routes without auth guards
+        id: scan-frontend
+        env:
+          FRONTEND: ${{ steps.stack.outputs.frontend }}
+        run: |
+          set -euo pipefail
+
+          FINDINGS=""
+
+          case "$FRONTEND" in
+
+            react|nextjs)
+              # <Route> or route entries without PrivateRoute / RequireAuth wrapper
+              MATCHES=$(grep -rn \
+                --include="*.jsx" --include="*.tsx" --include="*.js" --include="*.ts" \
+                -E "<Route|path\s*:" . \
+                | grep -vE "PrivateRoute|ProtectedRoute|RequireAuth|AuthRoute|withAuth|isAuthenticated|useAuth|AuthGuard|canActivate" \
+                | grep -vE "^\s*//" \
+                | head -30 || true)
+              ;;
+
+            vue)
+              MATCHES=$(grep -rn \
+                --include="*.js" --include="*.ts" --include="*.vue" \
+                -E "path\s*:" . \
+                | grep -vE "requiresAuth|meta.*auth|beforeEnter|navigationGuard|authRequired|isAuthenticated" \
+                | grep -vE "^\s*//" \
+                | head -30 || true)
+              ;;
+
+            angular)
+              MATCHES=$(grep -rn \
+                --include="*.ts" \
+                -E "path\s*:" . \
+                | grep -vE "canActivate|AuthGuard|canLoad|canActivateChild|isAuthenticated" \
+                | grep -vE "^\s*//" \
+                | head -30 || true)
+              ;;
+
+            *)
+              MATCHES=""
+              ;;
+          esac
+
+          if [ -n "$MATCHES" ]; then
+            FINDINGS=$(echo "$MATCHES" | awk '{print "- `" $0 "`"}' | head -25)
+          fi
+
+          {
+            echo "findings<<FRONTEND_EOF"
+            echo "$FINDINGS"
+            echo "FRONTEND_EOF"
+            echo "has_findings=$([ -n "$FINDINGS" ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
+      # ── Decide whether an issue is needed ─────────────────────────────────
+      - name: Evaluate findings
+        id: eval
+        run: |
+          PROBE_HIT="${{ steps.probe.outputs.has_unprotected }}"
+          BE_HIT="${{ steps.scan-backend.outputs.has_findings }}"
+          FE_HIT="${{ steps.scan-frontend.outputs.has_findings }}"
+
+          if [[ "$PROBE_HIT" == "true" || "$BE_HIT" == "true" || "$FE_HIT" == "true" ]]; then
+            echo "needs_issue=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_issue=false" >> "$GITHUB_OUTPUT"
+            echo "✅ No authentication gaps found. No issue will be created."
+          fi
+
+      # ── Check for an existing open auth-audit issue (avoid duplicates) ─────
+      - name: Check for existing open auth-audit issue
+        id: existing
+        if: steps.eval.outputs.needs_issue == 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner:    context.repo.owner,
+              repo:     context.repo.repo,
+              labels:   'auth-audit',
+              state:    'open',
+              per_page: 5,
+            });
+
+            if (issues.length > 0) {
+              console.log(`Open auth-audit issue already exists: #${issues[0].number}`);
+              core.setOutput('exists',       'true');
+              core.setOutput('issue_number', String(issues[0].number));
+              core.setOutput('issue_url',    issues[0].html_url);
+            } else {
+              core.setOutput('exists', 'false');
+            }
+
+      # ── Create the GitHub issue ────────────────────────────────────────────
+      - name: Create auth issue and assign to Copilot
+        id: issue
+        if: steps.eval.outputs.needs_issue == 'true' && steps.existing.outputs.exists != 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const backend       = '${{ steps.stack.outputs.backend }}';
+            const frontend      = '${{ steps.stack.outputs.frontend }}';
+            const authType      = '${{ steps.stack.outputs.auth }}';
+            const serverUrl     = '${{ steps.config.outputs.server_url }}' || '${{ inputs.server-url }}' || '(no server URL provided)';
+            const authEndpoint  = '${{ steps.config.outputs.auth_endpoint }}';
+            const configSrc     = '${{ steps.config.outputs.source }}' || 'input';
+            const jwtSigSet     = '${{ steps.config.outputs.jwt_signature }}' !== '';
+            const signedProbe   = `${{ steps.probe.outputs.signed_probe }}`.trim();
+            const probeHit      = '${{ steps.probe.outputs.has_unprotected }}' === 'true';
+            const beHit         = '${{ steps.scan-backend.outputs.has_findings }}' === 'true';
+            const feHit         = '${{ steps.scan-frontend.outputs.has_findings }}' === 'true';
+            const unprotected   = `${{ steps.probe.outputs.unprotected }}`.trim();
+            const beFindings    = `${{ steps.scan-backend.outputs.findings }}`.trim();
+            const feFindings    = `${{ steps.scan-frontend.outputs.findings }}`.trim();
+            const probeErrors   = `${{ steps.probe.outputs.errors }}`.trim();
+            
+            // ── Backend implementation snippets ───────────────────────────
+            const backendSnippets = {
+              'nodejs-express': `
+            \`\`\`js
+            // middleware/auth.js
+            const jwt = require('jsonwebtoken');
+            
+            function authenticate(req, res, next) {
+              const token = req.headers.authorization?.split(' ')[1];
+              if (!token) return res.status(401).json({ error: 'No token provided' });
+              try {
+                req.user = jwt.verify(token, process.env.JWT_SECRET);
+                next();
+              } catch {
+                return res.status(401).json({ error: 'Invalid or expired token' });
+              }
+            }
+            
+            module.exports = { authenticate };
+            
+            // routes/index.js — apply to all protected routes
+            const { authenticate } = require('../middleware/auth');
+            router.use(authenticate);           // global
+            router.get('/profile', authenticate, handler);  // per-route
+            \`\`\``,
+            
+              'golang-gin': `
+            \`\`\`go
+            // middleware/auth.go
+            package middleware
+            
+            import (
+                "net/http"
+                "strings"
+                "github.com/gin-gonic/gin"
+                "github.com/golang-jwt/jwt/v5"
+            )
+            
+            func AuthRequired(secret string) gin.HandlerFunc {
+                return func(c *gin.Context) {
+                    header := c.GetHeader("Authorization")
+                    if !strings.HasPrefix(header, "Bearer ") {
+            c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing token"})
+            return
+                    }
+                    token, err := jwt.Parse(strings.TrimPrefix(header, "Bearer "), func(t *jwt.Token) (any, error) {
+            return []byte(secret), nil
+                    })
+                    if err != nil || !token.Valid {
+            c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
+            return
+                    }
+                    c.Next()
+                }
+            }
+            
+            // router/router.go
+            protected := r.Group("/api")
+            protected.Use(middleware.AuthRequired(os.Getenv("JWT_SECRET")))
+            {
+                protected.GET("/users", handlers.GetUsers)
+                protected.GET("/profile", handlers.GetProfile)
+            }
+            \`\`\``,
+            
+              'python-fastapi': `
+            \`\`\`python
+            # auth/dependencies.py
+            from fastapi import Depends, HTTPException, status
+            from fastapi.security import OAuth2PasswordBearer
+            from jose import JWTError, jwt
+            import os
+            
+            oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
+            
+            async def get_current_user(token: str = Depends(oauth2_scheme)):
+                try:
+                    payload = jwt.decode(token, os.getenv("JWT_SECRET"), algorithms=["HS256"])
+                    user_id = payload.get("sub")
+                    if user_id is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
+                    return user_id
+                except JWTError:
+                    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
+            
+            # routes/users.py — protect endpoints
+            from auth.dependencies import get_current_user
+            
+            @router.get("/users", dependencies=[Depends(get_current_user)])
+            async def get_users(current_user = Depends(get_current_user)):
+                ...
+            \`\`\``,
+            
+              'python-django': `
+            \`\`\`python
+            # Apply globally in settings.py
+            REST_FRAMEWORK = {
+                'DEFAULT_AUTHENTICATION_CLASSES': [
+                    'rest_framework_simplejwt.authentication.JWTAuthentication',
+                ],
+                'DEFAULT_PERMISSION_CLASSES': [
+                    'rest_framework.permissions.IsAuthenticated',
+                ],
+            }
+            
+            # Or per-view
+            from rest_framework.permissions import IsAuthenticated
+            from rest_framework.decorators import permission_classes
+            
+            @api_view(['GET'])
+            @permission_classes([IsAuthenticated])
+            def get_users(request):
+                ...
+            
+            # Class-based view
+            class UserView(APIView):
+                permission_classes = [IsAuthenticated]
+            \`\`\``,
+            
+              'java-spring': `
+            \`\`\`java
+            // SecurityConfig.java
+            @Configuration
+            @EnableWebSecurity
+            @EnableMethodSecurity
+            public class SecurityConfig {
+                @Bean
+                public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+                    return http
+            .csrf(AbstractHttpConfigurer::disable)
+            .sessionManagement(s -> s.sessionCreationPolicy(STATELESS))
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/auth/**", "/public/**").permitAll()
+                .anyRequest().authenticated()
+            )
+            .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class)
+            .build();
+                }
+            }
+            
+            // On specific endpoints
+            @GetMapping("/users")
+            @PreAuthorize("isAuthenticated()")
+            public ResponseEntity<?> getUsers() { ... }
+            \`\`\``,
+            };
+            
+            // ── Frontend implementation snippets ──────────────────────────
+            const frontendSnippets = {
+              react: `
+            \`\`\`tsx
+            // components/ProtectedRoute.tsx
+            import { Navigate, Outlet } from 'react-router-dom';
+            import { useAuth } from '../hooks/useAuth';
+            
+            export function ProtectedRoute() {
+              const { token } = useAuth();
+              return token ? <Outlet /> : <Navigate to="/login" replace />;
+            }
+            
+            // hooks/useAuth.ts
+            import { create } from 'zustand';
+            interface AuthState {
+              token: string | null;
+              setToken: (t: string | null) => void;
+            }
+            export const useAuth = create<AuthState>((set) => ({
+              token: localStorage.getItem('token'),
+              setToken: (token) => { localStorage.setItem('token', token ?? ''); set({ token }); },
+            }));
+            
+            // App.tsx — wrap protected routes
+            <Routes>
+              <Route path="/login" element={<Login />} />
+              <Route element={<ProtectedRoute />}>
+                <Route path="/dashboard" element={<Dashboard />} />
+                <Route path="/profile"   element={<Profile />} />
+              </Route>
+            </Routes>
+            
+            // api/client.ts — attach token to every request
+            axios.interceptors.request.use((config) => {
+              const token = localStorage.getItem('token');
+              if (token) config.headers.Authorization = \`Bearer \${token}\`;
+              return config;
+            });
+            \`\`\``,
+            
+              nextjs: `
+            \`\`\`ts
+            // middleware.ts  (Next.js App Router)
+            import { NextResponse } from 'next/server';
+            import type { NextRequest } from 'next/server';
+            
+            const PUBLIC_PATHS = ['/login', '/register', '/api/auth'];
+            
+            export function middleware(request: NextRequest) {
+              const token = request.cookies.get('token')?.value
+                || request.headers.get('authorization')?.split(' ')[1];
+            
+              const isPublic = PUBLIC_PATHS.some(p => request.nextUrl.pathname.startsWith(p));
+              if (!isPublic && !token) {
+                return NextResponse.redirect(new URL('/login', request.url));
+              }
+              return NextResponse.next();
+            }
+            
+            export const config = { matcher: ['/((?!_next|favicon.ico).*)'] };
+            
+            // For API routes — app/api/users/route.ts
+            import { getServerSession } from 'next-auth';
+            export async function GET() {
+              const session = await getServerSession();
+              if (!session) return Response.json({ error: 'Unauthorized' }, { status: 401 });
+              ...
+            }
+            \`\`\``,
+            
+              vue: `
+            \`\`\`ts
+            // router/index.ts
+            import { createRouter } from 'vue-router';
+            import { useAuthStore } from '@/stores/auth';
+            
+            const router = createRouter({
+              routes: [
+                { path: '/login', component: Login },
+                { path: '/dashboard', component: Dashboard, meta: { requiresAuth: true } },
+                { path: '/profile',   component: Profile,   meta: { requiresAuth: true } },
+              ],
+            });
+            
+            router.beforeEach((to, _from, next) => {
+              const auth = useAuthStore();
+              if (to.meta.requiresAuth && !auth.isAuthenticated) {
+                next({ path: '/login', query: { redirect: to.fullPath } });
+              } else {
+                next();
+              }
+            });
+            
+            // stores/auth.ts
+            export const useAuthStore = defineStore('auth', {
+              state: () => ({ token: localStorage.getItem('token') }),
+              getters: { isAuthenticated: (s) => !!s.token },
+              actions: {
+                setToken(token: string) {
+                  this.token = token;
+                  localStorage.setItem('token', token);
+                  axios.defaults.headers.common['Authorization'] = \`Bearer \${token}\`;
+                },
+              },
+            });
+            \`\`\``,
+            
+              angular: `
+            \`\`\`ts
+            // guards/auth.guard.ts
+            import { inject } from '@angular/core';
+            import { CanActivateFn, Router } from '@angular/router';
+            import { AuthService } from '../services/auth.service';
+            
+            export const authGuard: CanActivateFn = () => {
+              const auth   = inject(AuthService);
+              const router = inject(Router);
+              return auth.isAuthenticated() ? true : router.parseUrl('/login');
+            };
+            
+            // app-routing.module.ts
+            const routes: Routes = [
+              { path: 'login',     component: LoginComponent },
+              { path: 'dashboard', component: DashboardComponent, canActivate: [authGuard] },
+              { path: 'profile',   component: ProfileComponent,   canActivate: [authGuard] },
+            ];
+            
+            // interceptors/auth.interceptor.ts
+            export const authInterceptor: HttpInterceptorFn = (req, next) => {
+              const token = inject(AuthService).getToken();
+              const authReq = token
+                ? req.clone({ setHeaders: { Authorization: \`Bearer \${token}\` } })
+                : req;
+              return next(authReq);
+            };
+            \`\`\``,
+            };
+            
+            const beSnippet = backendSnippets[backend]  || backendSnippets['nodejs-express'];
+            const feSnippet = frontendSnippets[frontend] || frontendSnippets['react'];
+            
+            const sections = [];
+            
+            // ── Probe results ─────────────────────────────────────────────
+            if (probeHit) {
+              sections.push([
+                `### 🔴 Endpoints Accessible Without Authentication`,
+                `The following endpoints returned a **2xx response** with no \`Authorization\` header:`,
+                ``,
+                unprotected,
+              ].join('\n'));
+            }
+            
+            if (probeErrors) {
+              sections.push([
+                `### ⚠️ Unreachable Endpoints`,
+                probeErrors,
+              ].join('\n'));
+            }
+            
+            if (signedProbe) {
+              sections.push([
+                `### 🔑 Authorized Probe Results (with signed JWT)`,
+                `These endpoints were also tested **with** a valid signed JWT:`,
+                ``,
+                signedProbe,
+              ].join('\n'));
+            }
+            
+            // ── Backend scan results ───────────────────────────────────────
+            if (beHit) {
+              sections.push([
+                `### 🔴 Backend Routes Without Auth Middleware (\`${backend}\`)`,
+                `Static scan found route definitions that appear to lack authentication middleware:`,
+                ``,
+                `<details><summary>Show matches</summary>`,
+                ``,
+                beFindings,
+                ``,
+                `</details>`,
+              ].join('\n'));
+            }
+            
+            // ── Frontend scan results ──────────────────────────────────────
+            if (feHit) {
+              sections.push([
+                `### 🔴 Frontend Routes Without Auth Guards (\`${frontend}\`)`,
+                `Static scan found route definitions that appear to lack authentication guards:`,
+                ``,
+                `<details><summary>Show matches</summary>`,
+                ``,
+                feFindings,
+                ``,
+                `</details>`,
+              ].join('\n'));
+            }
+            
+            const body = [
+              `## 🔐 Authentication Gap Detected`,
+              ``,
+              `> Automated audit — workflow run [#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})`,
+              ``,
+              `### Scan Summary`,
+              `| Check | Result |`,
+              `|-------|--------|`,
+              `| Backend Technology  | \`${backend}\` |`,
+              `| Frontend Technology | \`${frontend}\` |`,
+              `| Auth Type           | \`${authType}\` |`,
+              `| Auth Endpoint       | \`${authEndpoint || serverUrl}\` _(${configSrc})_ |`,
+              `| JWT Signature       | ${jwtSigSet ? '✅ Fetched from config API — used for backend validation and probe' : '⚪ Not provided'} |`,
+              `| Unprotected Endpoints (runtime) | ${probeHit  ? '🔴 Found' : '⚪ Not probed'} |`,
+              `| Backend Routes (static scan)    | ${beHit     ? '🔴 Missing auth middleware' : '✅ None'} |`,
+              `| Frontend Routes (static scan)   | ${feHit     ? '🔴 Missing auth guards' : '✅ None'} |`,
+              ``,
+              ...sections,
+              ``,
+              `---`,
+              ``,
+              `## 🤖 Copilot — Implementation Required`,
+              ``,
+              `Implement **${authType}** authentication in **both** the backend and frontend as described below.`,
+              ``,
+              `---`,
+              ``,
+              `### 1 · Backend Fix (\`${backend}\`) — JWT Validation`,
+              ``,
+              `**Every protected route MUST validate the incoming JWT using the signature from the config API.**`,
+              ``,
+              jwtSigSet
+                ? [
+                    `The JWT signature is stored in the environment variable \`JWT_SIGNATURE\` (fetched from \`${authEndpoint}\`).`,
+                    `**Do NOT hardcode this value.** Read it from the environment at runtime.`,
+                    ``,
+                    `The backend must:`,
+                    `1. Extract the token from the \`Authorization: Bearer <token>\` header`,
+                    `2. Verify the token signature using \`JWT_SIGNATURE\` and HS256 algorithm`,
+                    `3. Reject tokens with \`401\` if missing, malformed, expired, or signature mismatch`,
+                    `4. Extract \`sub\` / claims from the verified payload and pass to the handler`,
+                  ].join('\n')
+                : `> ⚠️ JWT signature was not provided by the config API — add token validation once the signature is available.`,
+              ``,
+              `**Checklist:**`,
+              `- [ ] Add auth middleware / dependency that reads \`Authorization: Bearer <token>\``,
+              `- [ ] Validate JWT signature using \`JWT_SIGNATURE\` env var (HS256)`,
+              `- [ ] Reject with \`401 Unauthorized\` on missing / invalid / expired tokens`,
+              `- [ ] Reject with \`403 Forbidden\` on insufficient permissions`,
+              `- [ ] Store \`JWT_SIGNATURE\` in environment variables — never commit to code`,
+              `- [ ] Add token expiry validation (\`exp\` claim check)`,
+              ``,
+              beSnippet,
+              ``,
+              `---`,
+              ``,
+              `### 2 · Frontend Fix (\`${frontend}\`) — Authorization Header on All API Calls`,
+              ``,
+              `**Every API request from the frontend MUST include \`Authorization: Bearer <jwt>\` header.**`,
+              ``,
+              `The frontend must:`,
+              `1. Read the JWT from \`localStorage\` (key: \`jwt_token\`)`,
+              `2. Attach it as an \`Authorization: Bearer <token>\` header on **every** outbound API request`,
+              `3. Never expose the JWT signature — it is a backend concern only`,
+              `4. Handle \`401\` responses: clear the token and redirect to \`${authEndpoint}\``,
+              ``,
+              `**Checklist:**`,
+              `- [ ] Create a \`ProtectedRoute\` / route guard that checks for a valid token`,
+              `- [ ] Redirect unauthenticated users to \`${authEndpoint}\``,
+              `- [ ] **Add HTTP interceptor / Axios default header** that attaches \`Authorization: Bearer <token>\` to every API call`,
+              `- [ ] Handle \`401\` API responses — clear localStorage and redirect to auth`,
+              `- [ ] Handle token expiry — redirect before the token expires`,
+              ``,
+              feSnippet,
+              ``,
+              `---`,
+              ``,
+              `### Environment Variables Required`,
+              `\`\`\`env`,
+              `# Backend — JWT validation`,
+              `JWT_SIGNATURE=<value from config API at ${authEndpoint}>`,
+              `JWT_EXPIRES_IN=15m`,
+              `JWT_REFRESH_EXPIRES_IN=7d`,
+              `\`\`\``,
+              ``,
+              `### Testing`,
+              `After implementing, verify:`,
+              `\`\`\`bash`,
+              `# /health — must return 200 without auth`,
+              `curl -s -o /dev/null -w "%{http_code}" ${serverUrl || 'https://your-api.example.com'}/health`,
+              ``,
+              `# Protected route — must return 401 without token`,
+              `curl -s -o /dev/null -w "%{http_code}" ${serverUrl || 'https://your-api.example.com'}/api/users`,
+              ``,
+              `# Protected route — must return 200 with valid token`,
+              `curl -s -o /dev/null -w "%{http_code}" \\`,
+              `  -H "Authorization: Bearer <valid-jwt>" \\`,
+              `  ${serverUrl || 'https://your-api.example.com'}/api/users`,
+              `\`\`\``,
+            ].join('\n');
+            
+            const { data: issue } = await github.rest.issues.create({
+              owner:     context.repo.owner,
+              repo:      context.repo.repo,
+              title:     `[Security] Missing authentication on backend and frontend`,
+              body,
+              labels:    ['security', 'auth-audit', 'automated'],
+              assignees: ['copilot'],
+            });
+            
+            core.setOutput('number', String(issue.number));
+            core.setOutput('url',    issue.html_url);
+            console.log(`Issue created: ${issue.html_url}`);
+            
+      # ── Already open → add a comment instead ─────────────────────────────
+      - name: Comment on existing issue (rescan results)
+        if: steps.eval.outputs.needs_issue == 'true' && steps.existing.outputs.exists == 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const issueNumber = parseInt('${{ steps.existing.outputs.issue_number }}', 10);
+            await github.rest.issues.createComment({
+              owner:        context.repo.owner,
+              repo:         context.repo.repo,
+              issue_number: issueNumber,
+              body: [
+                `## 🔄 Re-scan — Run #${{ github.run_number }}`,
+                ``,
+                `Authentication gaps are **still present** as of $(date -u +"%Y-%m-%d %H:%M UTC").`,
+                ``,
+                `| Check | Result |`,
+                `|-------|--------|`,
+                `| Unprotected endpoints (runtime) | ${'${{ steps.probe.outputs.has_unprotected }}' === 'true' ? '🔴 Still exposed' : '⚪ Not probed'} |`,
+                `| Backend routes (static scan)    | ${'${{ steps.scan-backend.outputs.has_findings }}' === 'true' ? '🔴 Still missing auth' : '✅ Clean'} |`,
+                `| Frontend routes (static scan)   | ${'${{ steps.scan-frontend.outputs.has_findings }}' === 'true' ? '🔴 Still missing guards' : '✅ Clean'} |`,
+              ].join('\n'),
+            });
+            
+                  # ── Generate static HTML audit report ─────────────────────────────────
+      - name: Generate HTML audit report
+        if: always()
+        env:
+          RUN_NUMBER:     ${{ github.run_number }}
+          RUN_ID:         ${{ github.run_id }}
+          SERVER_URL:     ${{ github.server_url }}
+          REPO:           ${{ github.repository }}
+          BACKEND:        ${{ steps.stack.outputs.backend }}
+          FRONTEND:       ${{ steps.stack.outputs.frontend }}
+          AUTH_TYPE:      ${{ steps.stack.outputs.auth }}
+          AUTH_ENDPOINT:  ${{ steps.config.outputs.auth_endpoint }}
+          JWT_SIG_SET:    ${{ steps.config.outputs.jwt_signature != '' }}
+          PROBE_HIT:      ${{ steps.probe.outputs.has_unprotected }}
+          BE_HIT:         ${{ steps.scan-backend.outputs.has_findings }}
+          FE_HIT:         ${{ steps.scan-frontend.outputs.has_findings }}
+          UNPROTECTED:    ${{ steps.probe.outputs.unprotected }}
+          BE_FINDINGS:    ${{ steps.scan-backend.outputs.findings }}
+          FE_FINDINGS:    ${{ steps.scan-frontend.outputs.findings }}
+          ISSUE_NUMBER:   ${{ steps.issue.outputs.number }}
+          ISSUE_URL:      ${{ steps.issue.outputs.url }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, html as htmllib
+          from datetime import datetime
+
+          def env(k, d=''):    return os.environ.get(k, d)
+          def esc(s):          return htmllib.escape(str(s))
+          def flag(k):         return env(k, '').strip().lower() == 'true'
+
+          run_number     = env('RUN_NUMBER')
+          run_url        = f"{env('SERVER_URL')}/{env('REPO')}/actions/runs/{env('RUN_ID')}"
+          backend        = env('BACKEND')
+          frontend       = env('FRONTEND')
+          auth_type      = env('AUTH_TYPE')
+          auth_endpoint  = env('AUTH_ENDPOINT')
+          jwt_sig_set    = flag('JWT_SIG_SET')
+          probe_hit      = flag('PROBE_HIT')
+          be_hit         = flag('BE_HIT')
+          fe_hit         = flag('FE_HIT')
+          generated      = datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')
+          issue_url      = env('ISSUE_URL')
+          issue_num      = env('ISSUE_NUMBER')
+
+          def status_badge(hit, label_hit, label_ok):
+              if hit:
+                  return f'<span class="badge bad">{label_hit}</span>'
+              return f'<span class="badge good">{label_ok}</span>'
+
+          def findings_block(raw, title, icon):
+              lines = [l.strip() for l in raw.strip().splitlines() if l.strip()]
+              if not lines:
+                  return ''
+              rows = ''.join(f'<li><code>{esc(l.lstrip("- "))}</code></li>' for l in lines[:30])
+              return f'''
+              <div class="finding-block">
+                <div class="finding-title">{icon} {esc(title)}</div>
+                <ul class="finding-list">{rows}</ul>
+              </div>'''
+
+          unprotected_block = findings_block(env('UNPROTECTED'), 'Endpoints accessible without auth (runtime probe)', '🔴')
+          be_block          = findings_block(env('BE_FINDINGS'),  f'Backend routes missing auth middleware ({backend})',  '🔴')
+          fe_block          = findings_block(env('FE_FINDINGS'),  f'Frontend routes missing auth guards ({frontend})',    '🔴')
+
+          any_hit = probe_hit or be_hit or fe_hit
+          headline_class = 'headline-fail' if any_hit else 'headline-pass'
+          headline_text  = '⚠️ Authentication Gaps Detected' if any_hit else '✅ No Authentication Gaps Found'
+
+          issue_link = (f'<a href="{issue_url}">GitHub Issue #{issue_num}</a>' if issue_url
+                        else '<em>No issue created</em>')
+
+          page = f"""<!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <title>Auth Security Audit — Run #{run_number}</title>
+            <style>
+              *{{box-sizing:border-box;margin:0;padding:0}}
+              body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f0f2f5;color:#1a1a2e}}
+              a{{color:#1565c0}}
+              header{{background:linear-gradient(135deg,#1a237e,#283593);color:#fff;padding:28px 40px}}
+              header h1{{font-size:1.6rem;font-weight:700}}
+              header p{{opacity:.8;font-size:.875rem;margin-top:6px}}
+              main{{max-width:1100px;margin:0 auto;padding:32px 24px}}
+              .headline{{border-radius:10px;padding:18px 24px;font-size:1.15rem;font-weight:700;margin-bottom:28px}}
+              .headline-fail{{background:#ffebee;color:#b71c1c;border-left:5px solid #e53935}}
+              .headline-pass{{background:#e8f5e9;color:#1b5e20;border-left:5px solid #43a047}}
+              /* ── summary grid ── */
+              .summary{{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:28px}}
+              .card{{background:#fff;border-radius:10px;padding:16px 20px;box-shadow:0 1px 6px rgba(0,0,0,.08)}}
+              .card .k{{font-size:.72rem;text-transform:uppercase;letter-spacing:.6px;color:#90a4ae;margin-bottom:5px}}
+              .card .v{{font-size:.95rem;font-weight:600;font-family:monospace}}
+              /* ── badges ── */
+              .badge{{display:inline-block;padding:3px 10px;border-radius:5px;font-size:.78rem;font-weight:700}}
+              .bad{{background:#ffcdd2;color:#b71c1c}}
+              .good{{background:#c8e6c9;color:#1b5e20}}
+              .skip{{background:#e0e0e0;color:#555}}
+              /* ── findings ── */
+              .finding-block{{background:#fff;border-radius:10px;padding:20px 24px;box-shadow:0 1px 6px rgba(0,0,0,.08);margin-bottom:16px}}
+              .finding-title{{font-weight:700;font-size:1rem;margin-bottom:12px;color:#37474f}}
+              .finding-list{{list-style:none;display:flex;flex-direction:column;gap:6px}}
+              .finding-list li code{{background:#f5f5f5;padding:4px 10px;border-radius:4px;font-size:.8rem;display:block;word-break:break-all;color:#37474f}}
+              /* ── checklist ── */
+              .checklist{{background:#fff;border-radius:10px;padding:20px 24px;box-shadow:0 1px 6px rgba(0,0,0,.08);margin-bottom:16px}}
+              .checklist h3{{font-size:.95rem;font-weight:700;color:#37474f;margin-bottom:12px}}
+              .checklist ul{{list-style:none;display:flex;flex-direction:column;gap:8px}}
+              .checklist li{{display:flex;align-items:flex-start;gap:10px;font-size:.875rem}}
+              .checklist li::before{{content:"☐";font-size:1rem;color:#90a4ae;flex-shrink:0}}
+              section h2{{font-size:1.05rem;font-weight:700;color:#37474f;margin-bottom:16px;padding-bottom:8px;border-bottom:2px solid #eceff1}}
+              .section{{margin-bottom:32px}}
+              footer{{text-align:center;padding:24px;color:#b0bec5;font-size:.78rem}}
+            </style>
+          </head>
+          <body>
+          <header>
+            <h1>🔐 Authentication Security Audit</h1>
+            <p>Run <a href="{run_url}" style="color:#90caf9">#{run_number}</a> &nbsp;·&nbsp; {generated}</p>
+          </header>
+          <main>
+            <div class="headline {headline_class}">{headline_text}</div>
+
+            <div class="summary">
+              <div class="card"><div class="k">Backend</div><div class="v">{esc(backend)}</div></div>
+              <div class="card"><div class="k">Frontend</div><div class="v">{esc(frontend)}</div></div>
+              <div class="card"><div class="k">Auth Type</div><div class="v">{esc(auth_type)}</div></div>
+              <div class="card"><div class="k">Auth Endpoint</div><div class="v" style="font-size:.8rem;word-break:break-all">{esc(auth_endpoint) if auth_endpoint else '(not set)'}</div></div>
+              <div class="card"><div class="k">JWT Signature</div><div class="v">{'<span class="badge good">✅ Fetched</span>' if jwt_sig_set else '<span class="badge skip">⚪ Not set</span>'}</div></div>
+              <div class="card"><div class="k">GitHub Issue</div><div class="v">{issue_link}</div></div>
+              <div class="card"><div class="k">Runtime Probe</div><div class="v">{status_badge(probe_hit, '🔴 Exposed', '✅ Protected') if env('PROBE_HIT') else '<span class="badge skip">⚪ Skipped</span>'}</div></div>
+              <div class="card"><div class="k">Backend Scan</div><div class="v">{status_badge(be_hit, '🔴 Missing auth', '✅ Clean')}</div></div>
+              <div class="card"><div class="k">Frontend Scan</div><div class="v">{status_badge(fe_hit, '🔴 Missing guards', '✅ Clean')}</div></div>
+            </div>
+
+            {'<div class="section"><h2>Findings</h2>' + unprotected_block + be_block + fe_block + '</div>' if any_hit else ''}
+
+            <div class="section">
+              <h2>Backend Fix Checklist &nbsp;<span style="font-weight:400;color:#90a4ae;font-size:.85rem">({esc(backend)})</span></h2>
+              <div class="checklist">
+                <ul>
+                  <li>Add authentication middleware that reads <code>Authorization: Bearer &lt;token&gt;</code> header</li>
+                  <li>Validate JWT signature using <code>JWT_SIGNATURE</code> env var (HS256) — never hardcode the secret</li>
+                  <li>Reject tokens with <code>401</code> if missing, malformed, expired, or signature mismatch</li>
+                  <li>Return <code>403 Forbidden</code> for authenticated but unauthorised requests</li>
+                  <li>Extract and forward verified payload claims (<code>sub</code>, roles) to route handlers</li>
+                  <li>Set token expiry: short-lived access token (15 min) + refresh token (7 days)</li>
+                  <li>Write unit tests that assert <code>401</code> on missing / invalid credentials</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="section">
+              <h2>Frontend Fix Checklist &nbsp;<span style="font-weight:400;color:#90a4ae;font-size:.85rem">({esc(frontend)})</span></h2>
+              <div class="checklist">
+                <ul>
+                  <li>Create a <code>ProtectedRoute</code> / route guard component that checks token validity</li>
+                  <li>Redirect unauthenticated users to <code>{esc(auth_endpoint) if auth_endpoint else '/login'}</code></li>
+                  <li><strong>Add HTTP interceptor / Axios default that attaches <code>Authorization: Bearer &lt;jwt&gt;</code> to every API call</strong></li>
+                  <li>Handle <code>401</code> API responses — clear localStorage and redirect to auth endpoint</li>
+                  <li>Read JWT payload via <code>atob</code> to check <code>exp</code> — never expose <code>JWT_SIGNATURE</code> client-side</li>
+                  <li>Implement expiry timer to redirect before the token expires</li>
+                </ul>
+              </div>
+            </div>
+
+          </main>
+          <footer>Generated by GitHub Actions · Auth Security Audit Pipeline</footer>
+          </body></html>"""
+
+          with open('auth-audit-report.html', 'w') as f:
+              f.write(page)
+          print(f"Generated auth-audit-report.html ({len(page)} bytes)")
+          PYEOF
+
+      # ── Upload HTML report to SharePoint ──────────────────────────────────
+      - name: Upload HTML report to SharePoint
+        if: always()
+        env:
+          AZURE_TENANT_ID:      ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID:      ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET:  ${{ secrets.AZURE_CLIENT_SECRET }}
+          SHAREPOINT_SITE_ID:   ${{ vars.SHAREPOINT_SITE_ID }}
+          SHAREPOINT_DRIVE_ID:  ${{ vars.SHAREPOINT_DRIVE_ID }}
+          SHAREPOINT_FOLDER:    ${{ vars.SHAREPOINT_FOLDER }}
+          RUN_NUMBER:           ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          [ ! -f auth-audit-report.html ] && { echo "HTML not generated, skipping."; exit 0; }
+
+          TOKEN=$(curl -sf -X POST \
+            "https://login.microsoftonline.com/${AZURE_TENANT_ID}/oauth2/v2.0/token" \
+            -d "grant_type=client_credentials" \
+            -d "client_id=${AZURE_CLIENT_ID}" \
+            -d "client_secret=${AZURE_CLIENT_SECRET}" \
+            -d "scope=https%3A%2F%2Fgraph.microsoft.com%2F.default" \
+            | jq -r '.access_token')
+
+          FOLDER="${SHAREPOINT_FOLDER}/auth-audit-run-${RUN_NUMBER}"
+          REMOTE="auth-audit-report.html"
+          UPLOAD_URL="https://graph.microsoft.com/v1.0/sites/${SHAREPOINT_SITE_ID}/drives/${SHAREPOINT_DRIVE_ID}/root:/${FOLDER}/${REMOTE}:/content"
+
+          HTTP_STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+            -X PUT \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -H "Content-Type: text/html" \
+            --data-binary "@auth-audit-report.html" \
+            "${UPLOAD_URL}")
+
+          if [[ "$HTTP_STATUS" =~ ^2 ]]; then
+            echo "✅ Uploaded ${REMOTE} → SharePoint/${FOLDER}/"
+          else
+            echo "❌ Upload failed (HTTP ${HTTP_STATUS})"
+          fi
+
+      # ── All clean ─────────────────────────────────────────────────────────
+      - name: All clean — no issue needed
+        if: steps.eval.outputs.needs_issue == 'false'
+        run: |
+          echo "✅ No authentication gaps detected."
+          {
+            echo "## ✅ Auth Audit Passed"
+            echo "No unprotected endpoints or missing auth guards found."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ── Job summary ───────────────────────────────────────────────────────
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Auth Audit Summary"
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Backend       | ${{ steps.stack.outputs.backend }} |"
+            echo "| Frontend      | ${{ steps.stack.outputs.frontend }} |"
+            echo "| Auth Type     | ${{ steps.stack.outputs.auth }} |"
+            echo "| Auth Endpoint | \`${{ steps.config.outputs.auth_endpoint }}\` |"
+            echo "| JWT Signature | ${{ steps.config.outputs.jwt_signature != '' && '✅ Fetched from config API' || '⚪ Not set' }} |"
+            echo "| Runtime probe     | ${{ steps.probe.outputs.has_unprotected == 'true' && '🔴 Unprotected endpoints found' || '⚪ Skipped' }} |"
+            echo "| Backend scan      | ${{ steps.scan-backend.outputs.has_findings == 'true' && '🔴 Missing auth middleware' || '✅ Clean' }} |"
+            echo "| Frontend scan     | ${{ steps.scan-frontend.outputs.has_findings == 'true' && '🔴 Missing auth guards / Authorization header' || '✅ Clean' }} |"
+            if [ "${{ steps.existing.outputs.exists }}" = "true" ]; then
+              echo "| Issue | [#${{ steps.existing.outputs.issue_number }}](${{ steps.existing.outputs.issue_url }}) (already open — comment added) |"
+            elif [ -n "${{ steps.issue.outputs.number }}" ]; then
+              echo "| Issue | [#${{ steps.issue.outputs.number }}](${{ steps.issue.outputs.url }}) created |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

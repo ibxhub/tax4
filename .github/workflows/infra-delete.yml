@@ -1,0 +1,302 @@
+name: "Infra — Delete"
+
+# Independent teardown for provisioned infrastructure. Does not run provision, deploy, or Okta.
+#
+# Run from Actions → "Infra — Delete", or use the focused workflows:
+#   • Infra — Delete Frontend  (.github/workflows/infra-delete-frontend.yml)
+#   • Infra — Delete Backend   (.github/workflows/infra-delete-backend.yml)
+#
+# Bucket: set once per repo in Settings (not on each run). See INFRA_DELETE_STATE_BUCKET_* below.
+# confirm: must be "yes" to destroy anything.
+
+permissions:
+  id-token: write
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      infra-delete-state-bucket:
+        description: "Optional override for all envs on this run. Leave empty — use repo variables INFRA_DELETE_STATE_BUCKET_DEV / _PROD instead."
+        required: false
+        type: string
+        default: ""
+      infra-delete-state-bucket-dev:
+        description: "Optional dev-only override (overrides INFRA_DELETE_STATE_BUCKET_DEV variable for this run)"
+        required: false
+        type: string
+        default: ""
+      infra-delete-state-bucket-prod:
+        description: "Optional prod-only override (overrides INFRA_DELETE_STATE_BUCKET_PROD variable for this run)"
+        required: false
+        type: string
+        default: ""
+      github-repository-name:
+        description: "Repository name only (e.g. my-app). Leave empty to resolve from the run context."
+        required: false
+        type: string
+        default: ""
+      has-frontend:
+        description: "Destroy frontend stack (S3 / CloudFront)"
+        required: true
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "true"
+      has-backend:
+        description: "Destroy backend stack (ECS / ALB / ECR)"
+        required: true
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "false"
+      isDev:
+        description: "Destroy dev environment stacks"
+        required: false
+        type: boolean
+        default: true
+      isProd:
+        description: "Destroy prod environment stacks"
+        required: false
+        type: boolean
+        default: false
+      remote-state-key-dev:
+        description: "Optional dev state key override (when not using default frontend|ECS/{env}/{project}/terraform.tfstate)"
+        required: false
+        type: string
+        default: ""
+      remote-state-key-prod:
+        description: "Optional prod state key override"
+        required: false
+        type: string
+        default: ""
+      delete-state-file:
+        description: "After each destroy, backup and remove the state object from the bucket"
+        required: false
+        type: boolean
+        default: false
+      confirm:
+        description: "Type 'yes' to confirm destroying selected infrastructure"
+        required: true
+        type: string
+        default: "no"
+      app-type:
+        description: "Stack label (passed to nested workflows for consistency)"
+        required: false
+        type: string
+        default: react
+      port:
+        required: false
+        type: string
+        default: "8074"
+      health-check-path:
+        required: false
+        type: string
+        default: "/ping"
+      existing-secrets-manager-arn:
+        required: false
+        type: string
+        default: ""
+      secrets-manager-required:
+        required: false
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "false"
+      container-secret-keys:
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  resolve-project-name:
+    name: Normalize project names
+    runs-on: ubuntu-latest
+    outputs:
+      github_repository_name_dev: ${{ steps.project_name.outputs.github_repository_name_dev }}
+      github_repository_name_prod: ${{ steps.project_name.outputs.github_repository_name_prod }}
+    steps:
+      - id: project_name
+        env:
+          RAW_NAME: ${{ inputs['github-repository-name'] || github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          BASE="${RAW_NAME//_/-}"
+          DEV="${BASE}"
+          PROD="${BASE}"
+          case "${DEV}" in
+            *-dev) ;;
+            *) DEV="${DEV}-dev" ;;
+          esac
+          case "${PROD}" in
+            *-prod) PROD="${PROD%-prod}" ;;
+          esac
+          echo "github_repository_name_dev=${DEV}" >> "$GITHUB_OUTPUT"
+          echo "github_repository_name_prod=${PROD}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Infra delete — project names"
+            echo ""
+            echo "| Environment | project-name |"
+            echo "|-------------|--------------|"
+            echo "| dev | \`${DEV}\` |"
+            echo "| prod | \`${PROD}\` |"
+            echo ""
+            echo "| Input | Value |"
+            echo "|-------|-------|"
+            echo "| infra-delete-state-bucket | \`${{ inputs['infra-delete-state-bucket'] || '<auto from repo settings>' }}\` |"
+            echo "| INFRA_DELETE_STATE_BUCKET_DEV | repo secret/variable |"
+            echo "| INFRA_DELETE_STATE_BUCKET_PROD | repo secret/variable |"
+            echo "| has-frontend | \`${{ inputs['has-frontend'] }}\` |"
+            echo "| has-backend | \`${{ inputs['has-backend'] }}\` |"
+            echo "| isDev | \`${{ inputs.isDev }}\` |"
+            echo "| isProd | \`${{ inputs.isProd }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  delete-environment-router:
+    name: Route dev/prod deletes
+    needs: resolve-project-name
+    runs-on: ubuntu-latest
+    outputs:
+      delete_dev: ${{ steps.route.outputs.delete_dev }}
+      delete_prod: ${{ steps.route.outputs.delete_prod }}
+    steps:
+      - id: route
+        env:
+          IS_DEV: ${{ inputs.isDev }}
+          IS_PROD: ${{ inputs.isProd }}
+        run: |
+          set -euo pipefail
+          DELETE_DEV=false
+          DELETE_PROD=false
+          if [ "${IS_DEV}" = "true" ]; then DELETE_DEV=true; fi
+          if [ "${IS_PROD}" = "true" ]; then DELETE_PROD=true; fi
+          if [ "${DELETE_DEV}" != "true" ] && [ "${DELETE_PROD}" != "true" ]; then
+            echo "::warning::Neither dev nor prod selected — nothing will be destroyed."
+          fi
+          echo "delete_dev=${DELETE_DEV}" >> "$GITHUB_OUTPUT"
+          echo "delete_prod=${DELETE_PROD}" >> "$GITHUB_OUTPUT"
+
+  frontend-dev:
+    name: Delete frontend (dev)
+    needs: [resolve-project-name, delete-environment-router]
+    if: >-
+      inputs.confirm == 'yes' &&
+      inputs['has-frontend'] == 'true' &&
+      needs.delete-environment-router.outputs.delete_dev == 'true'
+    uses: ./.github/workflows/infra-delete-frontend.yml
+    secrets: inherit
+    with:
+      infra-delete-state-bucket: ${{ inputs['infra-delete-state-bucket-dev'] || inputs['infra-delete-state-bucket'] }}
+      environment: dev
+      github-repository-name: ${{ needs.resolve-project-name.outputs.github_repository_name_dev }}
+      remote-state-key: ${{ inputs['remote-state-key-dev'] }}
+      delete-state-file: ${{ inputs['delete-state-file'] }}
+      confirm: ${{ inputs.confirm }}
+
+  frontend-prod:
+    name: Delete frontend (prod)
+    needs: [resolve-project-name, delete-environment-router]
+    if: >-
+      inputs.confirm == 'yes' &&
+      inputs['has-frontend'] == 'true' &&
+      needs.delete-environment-router.outputs.delete_prod == 'true'
+    uses: ./.github/workflows/infra-delete-frontend.yml
+    secrets: inherit
+    with:
+      infra-delete-state-bucket: ${{ inputs['infra-delete-state-bucket-prod'] || inputs['infra-delete-state-bucket'] }}
+      environment: prod
+      github-repository-name: ${{ needs.resolve-project-name.outputs.github_repository_name_prod }}
+      remote-state-key: ${{ inputs['remote-state-key-prod'] }}
+      delete-state-file: ${{ inputs['delete-state-file'] }}
+      confirm: ${{ inputs.confirm }}
+
+  backend-dev:
+    name: Delete backend (dev)
+    needs: [resolve-project-name, delete-environment-router]
+    if: >-
+      inputs.confirm == 'yes' &&
+      inputs['has-backend'] == 'true' &&
+      needs.delete-environment-router.outputs.delete_dev == 'true'
+    uses: ./.github/workflows/infra-delete-backend.yml
+    secrets: inherit
+    with:
+      infra-delete-state-bucket: ${{ inputs['infra-delete-state-bucket-dev'] || inputs['infra-delete-state-bucket'] }}
+      environment: dev
+      github-repository-name: ${{ needs.resolve-project-name.outputs.github_repository_name_dev }}
+      remote-state-key: ${{ inputs['remote-state-key-dev'] }}
+      port: ${{ inputs.port }}
+      health-check-path: ${{ inputs['health-check-path'] }}
+      existing-secrets-manager-arn: ${{ inputs['existing-secrets-manager-arn'] }}
+      secrets-manager-required: ${{ inputs['secrets-manager-required'] }}
+      container-secret-keys: ${{ inputs['container-secret-keys'] }}
+      delete-state-file: ${{ inputs['delete-state-file'] }}
+      confirm: ${{ inputs.confirm }}
+
+  backend-prod:
+    name: Delete backend (prod)
+    needs: [resolve-project-name, delete-environment-router]
+    if: >-
+      inputs.confirm == 'yes' &&
+      inputs['has-backend'] == 'true' &&
+      needs.delete-environment-router.outputs.delete_prod == 'true'
+    uses: ./.github/workflows/infra-delete-backend.yml
+    secrets: inherit
+    with:
+      infra-delete-state-bucket: ${{ inputs['infra-delete-state-bucket-prod'] || inputs['infra-delete-state-bucket'] }}
+      environment: prod
+      github-repository-name: ${{ needs.resolve-project-name.outputs.github_repository_name_prod }}
+      remote-state-key: ${{ inputs['remote-state-key-prod'] }}
+      port: ${{ inputs.port }}
+      health-check-path: ${{ inputs['health-check-path'] }}
+      existing-secrets-manager-arn: ${{ inputs['existing-secrets-manager-arn'] }}
+      secrets-manager-required: ${{ inputs['secrets-manager-required'] }}
+      container-secret-keys: ${{ inputs['container-secret-keys'] }}
+      delete-state-file: ${{ inputs['delete-state-file'] }}
+      confirm: ${{ inputs.confirm }}
+
+  abort-without-confirm:
+    name: Abort — confirmation required
+    if: inputs.confirm != 'yes'
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error::Destroy aborted — set confirm to 'yes' to destroy infrastructure."
+          exit 1
+
+  summary:
+    name: Delete summary
+    needs:
+      - delete-environment-router
+      - frontend-dev
+      - frontend-prod
+      - backend-dev
+      - backend-prod
+    if: always() && inputs.confirm == 'yes'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report results
+        env:
+          FE_DEV: ${{ needs.frontend-dev.result }}
+          FE_PROD: ${{ needs.frontend-prod.result }}
+          BE_DEV: ${{ needs.backend-dev.result }}
+          BE_PROD: ${{ needs.backend-prod.result }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Infra delete results"
+            echo ""
+            echo "| Stack | Environment | Result |"
+            echo "|-------|-------------|--------|"
+            echo "| frontend | dev | ${FE_DEV:-skipped} |"
+            echo "| frontend | prod | ${FE_PROD:-skipped} |"
+            echo "| backend | dev | ${BE_DEV:-skipped} |"
+            echo "| backend | prod | ${BE_PROD:-skipped} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for r in "${FE_DEV:-skipped}" "${FE_PROD:-skipped}" "${BE_DEV:-skipped}" "${BE_PROD:-skipped}"; do
+            if [ "${r}" = "failure" ]; then
+              exit 1
+            fi
+          done

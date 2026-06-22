@@ -1,0 +1,296 @@
+name: "Deployment chain (analyze → infra)"
+
+# Two dispatched workflow runs:
+#   1) aws-deployment-startergy  2) infra-provision (which nests Deploy (CD) via reusable workflow)
+# No separate deploy-cd dispatch here — that would run CD twice.
+# `gh` + REST API carry outputs between runs. Requires token `actions: write`.
+# Child `gh workflow run --ref` uses GITHUB_REF_NAME: that branch must contain
+# `.github/workflows/aws-deployment-startergy.yml` (and infra/deploy files) with workflow_dispatch.
+
+permissions:
+  contents: read
+  actions: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip-copilot-issue:
+        description: "Skip Copilot issue automation on the strategy workflow"
+        required: false
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "true"
+      environment:
+        description: "Terraform / ABCD environment label"
+        required: false
+        type: string
+        default: "dev"
+      github-repository-name:
+        description: "Repository name only (e.g. sushreya-test). Leave empty for this repo."
+        required: false
+        type: string
+        default: ""
+      port:
+        description: "Application port (strategy + backend infra)"
+        required: false
+        type: string
+        default: "8074"
+      health-check-path:
+        description: "Health check path (strategy + backend infra)"
+        required: false
+        type: string
+        default: "/ping"
+      deployment-id:
+        description: "Optional — SharePoint deployment row ID; forwarded to Infra → Deploy (CD)"
+        required: false
+        type: string
+        default: ""
+      APP_LOOKUP_ID:
+        description: "Optional — SharePoint app lookup ID; forwarded to Infra → Deploy (CD)"
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  chain:
+    name: Analyze → Infra (dispatch)
+    runs-on: ubuntu-latest
+    steps:
+      # `gh workflow run` / `gh run list` resolve the repo via git when GH_REPO is unset; without a checkout the workspace has no `.git` → "fatal: not a git repository".
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # ── 1) Strategy ─────────────────────────────────────────────────────
+      - name: Dispatch aws-deployment-startergy and wait
+        id: strategy
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REF="${GITHUB_REF_NAME}"
+          SKIP_BOOL="${{ inputs['skip-copilot-issue'] == 'true' }}"
+          gh workflow run .github/workflows/aws-deployment-startergy.yml \
+            --ref "${REF}" \
+            -f "skip-copilot-issue=${SKIP_BOOL}" \
+            -f "port=${{ inputs.port }}" \
+            -f "health-check-path=${{ inputs['health-check-path'] }}"
+          sleep 12
+          RID="$(gh run list --workflow=.github/workflows/aws-deployment-startergy.yml --branch "${REF}" --limit 1 --json databaseId -q '.[0].databaseId')"
+          test -n "${RID}"
+          echo "run_id=${RID}" >> "${GITHUB_OUTPUT}"
+          gh run watch "${RID}"
+          test "$(gh run view "${RID}" --json conclusion -q .conclusion)" = "success"
+
+      - name: Read Analyze Repository outputs
+        id: analyze
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          RID="${{ steps.strategy.outputs.run_id }}"
+
+          # Prefer artifact from Analyze job — REST list/get job payloads often omit or delay `outputs`.
+          HDIR="/tmp/analyze-handoff-${RID}"
+          rm -rf "${HDIR}" 2>/dev/null || true
+          PT=""
+          for _try in 1 2 3 4 5 6 7 8 9 10; do
+            if gh run download "${RID}" --name analyze-handoff -D "${HDIR}" 2>/dev/null && [ -f "${HDIR}/analyze-handoff.json" ]; then
+              PT="$(jq -r '.project_type // empty' "${HDIR}/analyze-handoff.json")"
+              if [ -n "${PT}" ]; then
+                _handoff="${HDIR}/analyze-handoff.json"
+                # Buffer then append — streaming many lines into GITHUB_OUTPUT can SIGPIPE jq on some runners.
+                _handoff_out="$(
+                  jq -r '
+                    def tfbool(v):
+                      if v == null then "false"
+                      elif (v | type) == "boolean" then (v | tostring)
+                      elif (v | type) == "string" then
+                        if (v | ascii_downcase) == "true" then "true" else "false" end
+                      else (v | tostring) end;
+                    "project_type=\(.project_type)",
+                    "has_frontend=\(tfbool(.has_frontend))",
+                    "has_backend=\(tfbool(.has_backend))",
+                    "repo_shape=\(.repo_shape)",
+                    "backend_required=\(tfbool(.backend_required))",
+                    "backend_confidence=\(.backend_confidence // "")",
+                    "backend_reason=\(.backend_reason // "")",
+                    "deployment_mode=\(.deployment_mode // "")",
+                    "port_out=\(.port // "")",
+                    "health_check_path=\(.health_check_path // "")",
+                    "db_path=\(.db_path // "")",
+                    "secrets_manager_required=\(tfbool(.secrets_manager_required))",
+                    "container_secret_keys=\(.container_secret_keys // "")"
+                  ' "${_handoff}"
+                )"
+                printf '%s\n' "${_handoff_out}" >> "${GITHUB_OUTPUT}"
+                _br="$(jq -r 'if (.backend_required == true) or ((.backend_required // "") | ascii_downcase) == "true" then "true" else "false" end' "${_handoff}")"
+                _hb="$(jq -r 'if (.has_backend == true) or ((.has_backend // "") | ascii_downcase) == "true" then "true" else "false" end' "${_handoff}")"
+                if [ "${_br}" = "true" ] && [ "${_hb}" != "true" ]; then
+                  _dm="$(jq -r '.deployment_mode // "unknown"' "${_handoff}")"
+                  _rs="$(jq -r '.backend_reason // "api/auth signals"' "${_handoff}")"
+                  echo "::notice title=External backend dependency::${_rs} — no backend code in repo; Infra runs frontend-only (mode: ${_dm})."
+                fi
+                rm -rf "${HDIR}" 2>/dev/null || true
+                exit 0
+              fi
+            fi
+            sleep 2
+          done
+          rm -rf "${HDIR}" 2>/dev/null || true
+
+          # Fallback: REST job outputs (older aws-deployment-startergy runs without artifact)
+          # `gh api --paginate` prints one JSON object per page (concatenated). Feeding that whole blob to jq fails; merge `.jobs` first.
+          JOBS="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RID}/jobs" --paginate | jq -s '[.[].jobs // []] | flatten')"
+          JOB="$(echo "${JOBS}" | jq -c '
+            [.[] | select((.name | ascii_downcase | gsub("^\\s+|\\s+$";"")) == "analyze repository")]
+            | sort_by(.completed_at // "")
+            | last // empty
+          ')"
+          if [ -z "${JOB}" ] || [ "${JOB}" = "null" ]; then
+            _names="$(echo "${JOBS}" | jq -r '[.[].name] | join(", ")')"
+            echo "::error::No Analyze Repository job. Job names for run ${RID}: ${_names}" >&2
+            exit 1
+          fi
+
+          pick_pt_from_job() {
+            local j="$1"
+            echo "${j}" | jq -r '
+              def pick(v):
+                if v == null then ""
+                elif (v | type) == "object" and (v | has("value")) then (v.value | tostring)
+                elif (v | type) == "boolean" then (v | tostring)
+                elif (v | type) == "number" then (v | tostring)
+                elif (v | type) == "string" then v
+                else (v | tostring) end;
+              pick((.outputs // {}).project_type)
+            '
+          }
+
+          PT=""
+          JOB_ID="$(echo "${JOB}" | jq -r '.id // empty')"
+          for _try in 1 2 3 4 5; do
+            PT="$(pick_pt_from_job "${JOB}")"
+            if [ -n "${PT}" ]; then break; fi
+            if [ -n "${JOB_ID}" ] && [ "${JOB_ID}" != "null" ]; then
+              JOB="$(gh api "repos/${GITHUB_REPOSITORY}/actions/jobs/${JOB_ID}")"
+              PT="$(pick_pt_from_job "${JOB}")"
+              if [ -n "${PT}" ]; then break; fi
+            fi
+            sleep 3
+            JOBS="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RID}/jobs" --paginate | jq -s '[.[].jobs // []] | flatten')"
+            JOB="$(echo "${JOBS}" | jq -c '
+              [.[] | select((.name | ascii_downcase | gsub("^\\s+|\\s+$";"")) == "analyze repository")]
+              | sort_by(.completed_at // "")
+              | last // empty
+            ')"
+            JOB_ID="$(echo "${JOB}" | jq -r '.id // empty')"
+          done
+
+          if [ -n "${PT}" ]; then
+            _job_out="$(
+              echo "${JOB}" | jq -r '
+                (.outputs // {}) as $o |
+                def o(v):
+                  if v == null then ""
+                  elif (v | type) == "object" and (v | has("value")) then (v.value | if . == null then "" else tostring end)
+                  elif (v | type) == "boolean" then (v | tostring)
+                  elif (v | type) == "number" then (v | tostring)
+                  elif (v | type) == "string" then v
+                  else (v | tostring) end;
+                [
+                  "project_type=" + o($o.project_type),
+                  "has_frontend=" + o($o.has_frontend),
+                  "has_backend=" + o($o.has_backend),
+                  "repo_shape=" + o($o.repo_shape),
+                  "backend_required=" + o($o.backend_required),
+                  "backend_confidence=" + o($o.backend_confidence),
+                  "backend_reason=" + o($o.backend_reason),
+                  "deployment_mode=" + o($o.deployment_mode),
+                  "port_out=" + o($o.port),
+                  "health_check_path=" + o($o.health_check_path),
+                  "secrets_manager_required=" + o($o.secrets_manager_required),
+                  "container_secret_keys=" + o($o.container_secret_keys)
+                ] | .[]
+              '
+            )"
+            printf '%s\n' "${_job_out}" >> "${GITHUB_OUTPUT}"
+          fi
+          if [ -z "${PT}" ]; then
+            echo "::error::Analyze job has empty project_type (no analyze-handoff artifact and no job outputs). Job JSON:" >&2
+            echo "${JOB}" | jq . >&2
+            exit 1
+          fi
+
+      # ── 2) Infra (Terraform only) ───────────────────────────────────────────
+      - name: Dispatch infra-provision and wait
+        id: infra
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOYMENT_ID: ${{ inputs['deployment-id'] }}
+          APP_LOOKUP: ${{ inputs.APP_LOOKUP_ID }}
+        run: |
+          set -euo pipefail
+          REF="${GITHUB_REF_NAME}"
+          REPO_NAME="${{ inputs['github-repository-name'] }}"
+          ARGS=(
+            workflow run .github/workflows/infra-provision.yml
+            --ref "${REF}"
+            -f "app-type=${{ steps.analyze.outputs.project_type }}"
+            -f "environment=${{ inputs.environment }}"
+            -f "has-frontend=${{ steps.analyze.outputs.has_frontend }}"
+            -f "has-backend=${{ steps.analyze.outputs.has_backend }}"
+            -f "backend-required=${{ steps.analyze.outputs.backend_required }}"
+            -f "port=${{ steps.analyze.outputs.port_out }}"
+            -f "health-check-path=${{ steps.analyze.outputs.health_check_path }}"
+            -f "secrets-manager-required=${{ steps.analyze.outputs.secrets_manager_required }}"
+            -f "container-secret-keys=${{ steps.analyze.outputs.container_secret_keys }}"
+          )
+          if [ -n "${REPO_NAME}" ]; then
+            ARGS+=(-f "github-repository-name=${REPO_NAME}")
+          fi
+          if [ -n "${DEPLOYMENT_ID}" ]; then
+            ARGS+=(-f "deployment-id=${DEPLOYMENT_ID}")
+          fi
+          if [ -n "${APP_LOOKUP}" ]; then
+            ARGS+=(-f "APP_LOOKUP_ID=${APP_LOOKUP}")
+          fi
+          ENV="${{ inputs.environment }}"
+          IS_DEV=true
+          IS_PROD=false
+          if [ "${ENV}" = "prod" ]; then
+            IS_DEV=false
+            IS_PROD=true
+          fi
+          ARGS+=(-f "isDev=${IS_DEV}" -f "isProd=${IS_PROD}")
+          gh "${ARGS[@]}"
+          sleep 12
+          IR="$(gh run list --workflow=.github/workflows/infra-provision.yml --branch "${REF}" --limit 1 --json databaseId -q '.[0].databaseId')"
+          test -n "${IR}"
+          echo "run_id=${IR}" >> "${GITHUB_OUTPUT}"
+          gh run watch "${IR}"
+          test "$(gh run view "${IR}" --json conclusion -q .conclusion)" = "success"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Deployment chain (analyze → infra)"
+            echo ""
+            echo "Application **Deploy (CD)** runs inside the **Infra** workflow as a nested job. Open that workflow run → job **Deploy (CD)** → tab **Summary** (not the chain job) to see **Public URL** and deployment details."
+            echo ""
+            echo "| Analyze signal | Value |"
+            echo "|----------------|-------|"
+            echo "| Deployment mode | \`${{ steps.analyze.outputs.deployment_mode || '—' }}\` |"
+            echo "| Backend code in repo | ${{ steps.analyze.outputs.has_backend || '—' }} |"
+            echo "| Backend dependency (API/auth) | ${{ steps.analyze.outputs.backend_required || '—' }} |"
+            echo "| Infra provisions frontend | ${{ steps.analyze.outputs.has_frontend == 'true' && steps.analyze.outputs.has_backend != 'true' && steps.analyze.outputs.backend_required != 'true' && 'yes' || 'no' }} |"
+            echo "| Infra provisions backend | ${{ (steps.analyze.outputs.has_backend == 'true' || steps.analyze.outputs.backend_required == 'true') && 'yes' || 'no' }} (fullstack or API dependency = backend only) |"
+            echo ""
+            echo "| Stage | Run |"
+            echo "|-------|-----|"
+            echo "| Strategy | [${{ steps.strategy.outputs.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ steps.strategy.outputs.run_id }}) |"
+            echo "| Infra (+ Deploy CD) | [${{ steps.infra.outputs.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ steps.infra.outputs.run_id }}) |"
+          } >> "${GITHUB_STEP_SUMMARY}"

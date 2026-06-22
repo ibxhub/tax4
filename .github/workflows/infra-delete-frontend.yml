@@ -1,0 +1,222 @@
+name: "Infra — Delete Frontend"
+
+# Destroys frontend infrastructure (S3, CloudFront, etc.) independently of provision.
+# Requires the same Terraform state bucket used during Infra — Frontend.
+#
+# Run alone or from infra-delete.yml.
+# Cross-repo checkout: ibxhub/ABCD-Terraform-Deployment @ dev-frontend (same as provision).
+
+permissions:
+  id-token: write
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      infra-delete-state-bucket:
+        description: "Optional one-run override. Leave empty — uses INFRA_DELETE_STATE_BUCKET_{DEV|PROD} or INFRA_DELETE_STATE_BUCKET from repo settings."
+        required: false
+        type: string
+        default: ""
+      environment:
+        required: true
+        type: choice
+        options:
+          - dev
+          - prod
+        default: dev
+      github-repository-name:
+        description: "Terraform project-name (e.g. my-app-dev or my-app for prod). Leave empty to resolve from repo + environment."
+        required: false
+        type: string
+        default: ""
+      remote-state-key:
+        description: "Optional override for the S3 state key (default frontend/{env}/{project}/terraform.tfstate)."
+        required: false
+        type: string
+        default: ""
+      delete-state-file:
+        description: "After destroy, backup and remove the state object from the bucket"
+        required: false
+        type: boolean
+        default: false
+      confirm:
+        description: "Type 'yes' to confirm destroying all frontend infrastructure"
+        required: true
+        type: string
+        default: "no"
+
+  workflow_call:
+    inputs:
+      infra-delete-state-bucket:
+        required: false
+        type: string
+        default: ""
+      environment:
+        required: false
+        type: string
+        default: dev
+      github-repository-name:
+        required: false
+        type: string
+        default: ""
+      remote-state-key:
+        required: false
+        type: string
+        default: ""
+      delete-state-file:
+        required: false
+        type: boolean
+        default: false
+      confirm:
+        required: true
+        type: string
+
+    outputs:
+      state_key:
+        value: ${{ jobs.destroy-frontend.outputs.state_key }}
+
+jobs:
+  resolve-project-name:
+    name: Normalize project name
+    runs-on: ubuntu-latest
+    outputs:
+      project_name: ${{ steps.project_name.outputs.project_name }}
+      state_key: ${{ steps.project_name.outputs.state_key }}
+    steps:
+      - id: project_name
+        env:
+          RAW_NAME: ${{ inputs['github-repository-name'] || github.event.repository.name }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          GITHUB_REPO_NAME_INPUT: ${{ inputs['github-repository-name'] }}
+          REMOTE_STATE_KEY_IN: ${{ inputs['remote-state-key'] }}
+        run: |
+          set -euo pipefail
+          BASE="${RAW_NAME//_/-}"
+          if [ -z "${BASE}" ]; then
+            echo "::error::project name is empty after normalization" >&2
+            exit 1
+          fi
+          case "${ENVIRONMENT}" in
+            prod|production)
+              case "${BASE}" in
+                *-prod) BASE="${BASE%-prod}" ;;
+              esac
+              ;;
+          esac
+          if [ -z "${GITHUB_REPO_NAME_INPUT}" ]; then
+            case "${ENVIRONMENT}" in
+              prod|production)
+                ;;
+              dev|development|*)
+                case "${BASE}" in
+                  *-dev) ;;
+                  *) BASE="${BASE}-dev" ;;
+                esac
+                ;;
+            esac
+          fi
+          if [ -n "${REMOTE_STATE_KEY_IN}" ]; then
+            STATE_KEY="${REMOTE_STATE_KEY_IN}"
+          else
+            STATE_KEY="frontend/${ENVIRONMENT}/${BASE}/terraform.tfstate"
+          fi
+          echo "project_name=${BASE}" >> "$GITHUB_OUTPUT"
+          echo "state_key=${STATE_KEY}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Frontend destroy inputs"
+            echo ""
+            echo "| Input | Value |"
+            echo "|-------|-------|"
+            echo "| environment | \`${ENVIRONMENT}\` |"
+            echo "| project-name | \`${BASE}\` |"
+            echo "| state key | \`${STATE_KEY}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  destroy-frontend:
+    name: Destroy frontend infrastructure
+    needs: resolve-project-name
+    if: inputs.confirm == 'yes'
+    runs-on: ubuntu-latest
+    outputs:
+      state_key: ${{ needs.resolve-project-name.outputs.state_key }}
+    steps:
+      - name: Checkout destroy scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/scripts/terraform-destroy-stack.sh
+            .github/scripts/resolve-tf-state-bucket.sh
+            .github/scripts/discover-tf-state-key.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-west-1' }}
+
+      - name: Resolve state bucket
+        id: bucket
+        env:
+          INPUT_BUCKET: ${{ inputs['infra-delete-state-bucket'] }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          SECRET_BUCKET: ${{ secrets.INFRA_DELETE_STATE_BUCKET }}
+          VAR_BUCKET: ${{ vars.INFRA_DELETE_STATE_BUCKET }}
+          SECRET_BUCKET_DEV: ${{ secrets.INFRA_DELETE_STATE_BUCKET_DEV }}
+          VAR_BUCKET_DEV: ${{ vars.INFRA_DELETE_STATE_BUCKET_DEV }}
+          SECRET_BUCKET_PROD: ${{ secrets.INFRA_DELETE_STATE_BUCKET_PROD }}
+          VAR_BUCKET_PROD: ${{ vars.INFRA_DELETE_STATE_BUCKET_PROD }}
+          STACK_TYPE: frontend
+          REMOTE_STATE_KEY: ${{ needs.resolve-project-name.outputs.state_key }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/resolve-tf-state-bucket.sh
+          .github/scripts/resolve-tf-state-bucket.sh
+          BUCKET="$(grep '^bucket=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2-)"
+          SOURCE="$(grep '^bucket_source=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2-)"
+          {
+            echo "### State bucket"
+            echo ""
+            echo "- **bucket:** \`${BUCKET}\`"
+            echo "- **source:** ${SOURCE}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout ABCD Terraform (frontend)
+        uses: actions/checkout@v4
+        with:
+          repository: ibxhub/ABCD-Terraform-Deployment
+          ref: dev-frontend
+          token: ${{ secrets.GH_PAT || github.token }}
+          path: abcd-terraform
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.15.2"
+          terraform_wrapper: false
+
+      - name: Terraform destroy
+        env:
+          STACK_TYPE: frontend
+          TF_STATE_BUCKET: ${{ steps.bucket.outputs.bucket }}
+          APP_NAME: ${{ needs.resolve-project-name.outputs.project_name }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          REMOTE_STATE_KEY: ${{ needs.resolve-project-name.outputs.state_key }}
+          CONFIRM_DESTROY: ${{ inputs.confirm }}
+          DELETE_STATE_FILE: ${{ inputs['delete-state-file'] }}
+          AWS_REGION: ${{ vars.AWS_REGION || 'us-west-1' }}
+        working-directory: abcd-terraform
+        run: |
+          set -euo pipefail
+          chmod +x "${GITHUB_WORKSPACE}/.github/scripts/terraform-destroy-stack.sh"
+          "${GITHUB_WORKSPACE}/.github/scripts/terraform-destroy-stack.sh"
+
+  abort-without-confirm:
+    name: Abort — confirmation required
+    if: inputs.confirm != 'yes'
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error::Destroy aborted — set confirm to 'yes' to destroy frontend infrastructure."
+          exit 1

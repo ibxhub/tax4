@@ -1,0 +1,157 @@
+name: "Claude · Analyze & Generate Deploy Config"
+
+# Standalone test workflow — analyze + scaffold + Claude only (no infra).
+# Full strategy replica: claude-aws-deployment-strategy.yml (workflow_call + dispatch).
+# Full chain replica: claude-deployment-chain.yml (strategy → infra).
+#
+# Required secrets:
+#   ANTHROPIC_API_KEY
+#   GH_PAT (recommended — push to protected branches) or GITHUB_TOKEN
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to analyze and commit on (default: current ref)"
+        required: false
+        type: string
+        default: ""
+      anthropic-api-key:
+        description: "Overrides ANTHROPIC_API_KEY secret"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  claude-generate:
+    name: "Claude · Generate Deploy Config"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Mask API key input
+        if: inputs.anthropic-api-key != ''
+        run: echo "::add-mask::${{ inputs.anthropic-api-key }}"
+
+      - name: Resolve branch
+        id: branch
+        run: |
+          BRANCH="${{ inputs.branch }}"
+          [ -z "$BRANCH" ] && BRANCH="${GITHUB_REF_NAME}"
+          echo "target=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.branch.outputs.target }}
+          fetch-depth: 0
+          token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Configure git
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Analyze repository
+        id: analyze
+        env:
+          INPUT_PORT: "8074"
+          INPUT_HEALTH: "/ping"
+          ANALYZE_HANDOFF: ${{ github.workspace }}/analyze-handoff.json
+        run: bash .github/scripts/detect-stack.sh
+
+      - name: Analyze summary
+        run: |
+          {
+            echo "## Analyze result"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Project type | \`${{ steps.analyze.outputs.project_type }}\` |"
+            echo "| Repo shape | \`${{ steps.analyze.outputs.repo_shape }}\` |"
+            echo "| Deployment mode | \`${{ steps.analyze.outputs.deployment_mode }}\` |"
+            echo "| Port / health | \`${{ steps.analyze.outputs.port }}\` / \`${{ steps.analyze.outputs.health_check_path }}\` |"
+            echo "| Backend in repo | ${{ steps.analyze.outputs.has_backend }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build deploy scaffold
+        id: scaffold
+        env:
+          PROJECT_TYPE: ${{ steps.analyze.outputs.project_type }}
+          FRONTEND_TYPE: ${{ steps.analyze.outputs.frontend_project_type }}
+          REPO_SHAPE: ${{ steps.analyze.outputs.repo_shape }}
+          HAS_BE: ${{ steps.analyze.outputs.has_backend }}
+          BACKEND_REQUIRED: ${{ steps.analyze.outputs.backend_required }}
+          BACKEND_REASON: ${{ steps.analyze.outputs.backend_reason }}
+          DEPLOYMENT_MODE: ${{ steps.analyze.outputs.deployment_mode }}
+          FULLSTACK_LAYOUT: ${{ steps.analyze.outputs.fullstack_layout }}
+          PORT: ${{ steps.analyze.outputs.port }}
+          HEALTH_PATH: ${{ steps.analyze.outputs.health_check_path }}
+          PORT_SOURCE: ${{ steps.analyze.outputs.port_source }}
+          HEALTH_SOURCE: ${{ steps.analyze.outputs.health_source }}
+          SECRETS_MANAGER_REQUIRED: ${{ steps.analyze.outputs.secrets_manager_required }}
+          CONTAINER_SECRET_KEYS: ${{ steps.analyze.outputs.container_secret_keys }}
+          BACKEND_ROOT: ${{ steps.analyze.outputs.backend_root }}
+          FRONTEND_ROOT: ${{ steps.analyze.outputs.frontend_root }}
+        run: |
+          chmod +x .github/scripts/build-deploy-scaffold.sh
+          bash .github/scripts/build-deploy-scaffold.sh
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Claude CLI
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Generate deploy config with Claude
+        id: claude
+        env:
+          ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key || secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ steps.branch.outputs.target }}
+          SCAFFOLD_FILE: deploy-scaffold.md
+          NORMALIZE_UPLOADED_HTML: ${{ steps.analyze.outputs.project_type == 'uploaded-html-site' && 'true' || 'false' }}
+          PROJECT_TYPE: ${{ steps.analyze.outputs.project_type }}
+          FRONTEND_PROJECT_TYPE: ${{ steps.analyze.outputs.frontend_project_type }}
+          REPO_SHAPE: ${{ steps.analyze.outputs.repo_shape }}
+          HAS_FRONTEND: ${{ steps.analyze.outputs.has_frontend }}
+          HAS_BACKEND: ${{ steps.analyze.outputs.has_backend }}
+          BACKEND_REQUIRED: ${{ steps.analyze.outputs.backend_required }}
+          DEPLOYMENT_MODE: ${{ steps.analyze.outputs.deployment_mode }}
+          FULLSTACK_LAYOUT: ${{ steps.analyze.outputs.fullstack_layout }}
+          BACKEND_ROOT: ${{ steps.analyze.outputs.backend_root }}
+          FRONTEND_ROOT: ${{ steps.analyze.outputs.frontend_root }}
+          DOCKERFILE_PATH: ${{ steps.analyze.outputs.dockerfile_path }}
+          DOCKER_BUILD_CONTEXT: ${{ steps.analyze.outputs.docker_build_context }}
+          PORT: ${{ steps.analyze.outputs.port }}
+          HEALTH_CHECK_PATH: ${{ steps.analyze.outputs.health_check_path }}
+          SECRETS_MANAGER_REQUIRED: ${{ steps.analyze.outputs.secrets_manager_required }}
+          CONTAINER_SECRET_KEYS: ${{ steps.analyze.outputs.container_secret_keys }}
+          CLAUDE_MAX_RETRIES: "2"
+          AWS_REGION: ${{ vars.AWS_REGION || secrets.AWS_REGION || 'us-west-1' }}
+          AWS_ACCOUNT: ${{ secrets.AWS_ACCOUNT_ID || '' }}
+        run: |
+          chmod +x .github/scripts/claude-deploy-config.sh \
+            .github/scripts/normalize-uploaded-html-index.sh
+          .github/scripts/claude-deploy-config.sh
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Claude Analyze & Deploy Config"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Branch | \`${{ steps.branch.outputs.target }}\` |"
+            echo "| Project type | \`${{ steps.analyze.outputs.project_type }}\` |"
+            echo "| Need scaffold | \`${{ steps.scaffold.outputs.need_scaffold }}\` |"
+            echo "| Claude status | \`${{ steps.claude.outputs.claude_status }}\` |"
+            echo "| Files changed | \`${{ steps.claude.outputs.files_changed }}\` |"
+            echo "| Commit | \`${{ steps.claude.outputs.commit_sha }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

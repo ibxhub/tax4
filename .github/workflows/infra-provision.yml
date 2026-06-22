@@ -1,0 +1,970 @@
+name: "Infra"
+
+# Umbrella entry point for infra.
+#
+# Per-env SharePoint gates: InfraSuccessDev/Prod, OktaSuccessDev/Prod, InfraRunIdDev/Prod (legacy InfraSuccess/OktaSuccess still supported).
+# Retry: dev passed + prod failed → next run skips dev Terraform/Okta and runs prod only.
+#
+# Umbrella entry point for infra:
+#   • frontend-only (no API dependency)     → Infra (frontend) only
+#   • backend-only                          → Infra (backend) only
+#   • fullstack (FE + BE code in repo)      → Infra (backend) only
+#   • frontend + backend_required (BFF/API) → Infra (backend) only — not S3-only frontend
+# You can also run them separately:
+#   • Actions → "Infra — Frontend"  (.github/workflows/infra-provision-frontend.yml)
+#   • Actions → "Infra — Backend"   (.github/workflows/infra-provision-backend.yml)
+#
+# Later, orchestrator.yml can call the same two workflows with `uses:` + matching `with:` / `secrets:`.
+#
+# github-repository-name: short repo name only (e.g. sushreya-test), NOT owner/repo.
+# Project names passed to ABCD Terraform: dev → {base}-dev, prod → {base} (canonical URL; state isolated by environment).
+# isDev / isProd: boolean flags — run dev and/or prod infra stacks (environment input kept for legacy callers).
+# Cross-repo: ibxhub/ABCD-Terraform-Deployment must allow this caller.
+
+permissions:
+  contents: read
+  id-token: write
+  # deploy-cd (nested) uses environments — callers must allow deployments on the token
+  deployments: write
+  # resolve-skipped-infra: gh run download + gh api …/actions/runs/…/jobs
+  actions: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      app-type:
+        description: "Stack label (e.g. go-server-ecs, react)"
+        required: true
+        type: string
+        default: react
+      github-repository-name:
+        description: "Repository name only (e.g. sushreya-test). Leave empty to resolve from the run context."
+        required: false
+        type: string
+        default: ""
+      has-frontend:
+        required: true
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "true"
+      has-backend:
+        required: true
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "true"
+      backend-required:
+        description: "From analyze — frontend needs a BFF/API (frontend-calls-api, openai, etc.)"
+        required: false
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "false"
+      port:
+        required: false
+        type: string
+        default: "8074"
+      health-check-path:
+        required: false
+        type: string
+        default: "/ping"
+      deployment-id:
+        description: "SharePoint deployment list item ID (optional). Passed to Deploy (CD) for status updates."
+        required: false
+        type: string
+        default: ""
+      isDev:
+        description: "Provision and deploy to the dev environment"
+        required: false
+        type: boolean
+        default: true
+      isProd:
+        description: "Provision and deploy to the prod environment"
+        required: false
+        type: boolean
+        default: false
+      base-branch:
+        description: "App branch to deploy (latest tip after Copilot). Empty = workflow ref name."
+        required: false
+        type: string
+        default: ""
+
+  workflow_call:
+    inputs:
+      app-type:
+        required: true
+        type: string
+      environment:
+        required: false
+        type: string
+        default: dev
+      github-repository-name:
+        description: "Short GitHub repo name (e.g. my-api). Empty = resolve from run context."
+        required: false
+        type: string
+        default: ""
+      has-frontend:
+        description: "From stack analysis (e.g. aws-deployment-startergy analyze)"
+        required: true
+        type: string
+      has-backend:
+        description: "From stack analysis — substantive backend code in repo (Dockerfile, server/, etc.)"
+        required: true
+        type: string
+      backend-required:
+        description: "From stack analysis — API/auth dependency without requiring frontend-only S3 infra"
+        required: false
+        type: string
+        default: "false"
+      port:
+        description: "Application port — prefer stack-analysis.outputs.port (repo-detected); this default is fallback only"
+        required: false
+        type: string
+        default: "8074"
+      health-check-path:
+        description: "Health check path (same as aws-deployment-startergy analyze → health_check_path)"
+        required: false
+        type: string
+        default: "/ping"
+      deployment-id:
+        description: "SharePoint deployment item ID (optional)"
+        required: false
+        type: string
+        default: ""
+      APP_LOOKUP_ID:
+        description: "SharePoint app lookup ID (optional)"
+        required: false
+        type: string
+        default: ""
+      existing-secrets-manager-arn:
+        description: "Pre-created Secrets Manager ARN (overrides EXISTING_SECRETS_MANAGER_ARN variable)"
+        required: false
+        type: string
+        default: ""
+      secrets-manager-required:
+        description: "From stack analyze — provision Secrets Manager when repo has secret signals (.env.example, etc.)"
+        required: false
+        type: string
+        default: "false"
+      container-secret-keys:
+        description: "Comma-separated ECS Secrets Manager JSON keys from repo (.env.example); overrides Terraform OpenAI defaults"
+        required: false
+        type: string
+        default: ""
+      isDev:
+        description: "Provision and deploy to the dev environment"
+        required: false
+        type: boolean
+        default: true
+      isProd:
+        description: "Provision and deploy to the prod environment"
+        required: false
+        type: boolean
+        default: false
+      base-branch:
+        description: "App branch to deploy (latest tip after Copilot). Empty = workflow ref name."
+        required: false
+        type: string
+        default: ""
+
+    outputs:
+      # workflow_call output values must map from job outputs only (not jobs.*.result); skipped jobs yield empty.
+      frontend_bucket_id:
+        value: ${{ jobs.frontend-dev.outputs.frontend_bucket_id || jobs.frontend-prod.outputs.frontend_bucket_id || '' }}
+      frontend_cloudfront_distribution_id:
+        value: ${{ jobs.frontend-dev.outputs.frontend_cloudfront_distribution_id || jobs.frontend-prod.outputs.frontend_cloudfront_distribution_id || '' }}
+      frontend_cloudfront_domain_name:
+        value: ${{ jobs.frontend-dev.outputs.frontend_cloudfront_domain_name || jobs.frontend-prod.outputs.frontend_cloudfront_domain_name || '' }}
+      frontend_cloudfront_url:
+        value: ${{ jobs.frontend-dev.outputs.frontend_cloudfront_url || jobs.frontend-prod.outputs.frontend_cloudfront_url || '' }}
+      frontend_custom_domain_name:
+        value: ${{ jobs.frontend-dev.outputs.frontend_custom_domain_name || jobs.frontend-prod.outputs.frontend_custom_domain_name || '' }}
+      frontend_site_url:
+        value: ${{ jobs.frontend-dev.outputs.frontend_site_url || jobs.frontend-prod.outputs.frontend_site_url || '' }}
+      backend_acm_certificate_arn:
+        value: ${{ jobs.backend-dev.outputs.backend_acm_certificate_arn || jobs.backend-prod.outputs.backend_acm_certificate_arn || '' }}
+      backend_api_public_url:
+        value: ${{ jobs.backend-dev.outputs.backend_api_public_url || jobs.backend-prod.outputs.backend_api_public_url || '' }}
+      backend_api_subdomain:
+        value: ${{ jobs.backend-dev.outputs.backend_api_subdomain || jobs.backend-prod.outputs.backend_api_subdomain || '' }}
+      backend_container_image_default:
+        value: ${{ jobs.backend-dev.outputs.backend_container_image_default || jobs.backend-prod.outputs.backend_container_image_default || '' }}
+      backend_ecr_repository_url:
+        value: ${{ jobs.backend-dev.outputs.backend_ecr_repository_url || jobs.backend-prod.outputs.backend_ecr_repository_url || '' }}
+      backend_ecs_cluster_name:
+        value: ${{ jobs.backend-dev.outputs.backend_ecs_cluster_name || jobs.backend-prod.outputs.backend_ecs_cluster_name || '' }}
+      backend_ecs_service_name:
+        value: ${{ jobs.backend-dev.outputs.backend_ecs_service_name || jobs.backend-prod.outputs.backend_ecs_service_name || '' }}
+      backend_route53_alb_alias_fqdn:
+        value: ${{ jobs.backend-dev.outputs.backend_route53_alb_alias_fqdn || jobs.backend-prod.outputs.backend_route53_alb_alias_fqdn || '' }}
+      backend_alb_dns_name:
+        value: ${{ jobs.backend-dev.outputs.backend_alb_dns_name || jobs.backend-prod.outputs.backend_alb_dns_name || '' }}
+      backend_secrets_manager_secret_arn:
+        value: ${{ jobs.backend-dev.outputs.backend_secrets_manager_secret_arn || jobs.backend-prod.outputs.backend_secrets_manager_secret_arn || '' }}
+      backend_suggested_remote_state_key:
+        value: ${{ jobs.backend-dev.outputs.backend_suggested_remote_state_key || jobs.backend-prod.outputs.backend_suggested_remote_state_key || '' }}
+      run_id:
+        value: ${{ jobs.public-url.outputs.run_id }}
+      skip_infra_dev:
+        value: ${{ jobs.read-sharepoint.outputs.skip_infra_dev }}
+      skip_infra_prod:
+        value: ${{ jobs.read-sharepoint.outputs.skip_infra_prod }}
+      skip_okta_dev:
+        value: ${{ jobs.read-sharepoint.outputs.skip_okta_dev }}
+      skip_okta_prod:
+        value: ${{ jobs.read-sharepoint.outputs.skip_okta_prod }}
+      skip_infra:
+        value: ${{ jobs.read-sharepoint.outputs.skip_infra }}
+      skip_okta:
+        value: ${{ jobs.read-sharepoint.outputs.skip_okta }}
+      infra_run_id_dev:
+        value: ${{ jobs.publish-env-status.outputs.infra_run_id_dev }}
+      infra_run_id_prod:
+        value: ${{ jobs.publish-env-status.outputs.infra_run_id_prod }}
+      infra_run_id:
+        value: ${{ jobs.publish-env-status.outputs.infra_run_id }}
+      deploy_dev_succeeded:
+        value: ${{ jobs.publish-env-status.outputs.deploy_dev_succeeded }}
+      deploy_prod_succeeded:
+        value: ${{ jobs.publish-env-status.outputs.deploy_prod_succeeded }}
+
+jobs:
+  resolve-project-name:
+    name: Normalize project name
+    runs-on: ubuntu-latest
+    outputs:
+      github_repository_name: ${{ steps.project_name.outputs.github_repository_name }}
+      github_repository_name_dev: ${{ steps.project_name.outputs.github_repository_name_dev }}
+      github_repository_name_prod: ${{ steps.project_name.outputs.github_repository_name_prod }}
+    steps:
+      - id: project_name
+        env:
+          RAW_NAME: ${{ inputs['github-repository-name'] || github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          BASE="${RAW_NAME//_/-}"
+          DEV="${BASE}"
+          PROD="${BASE}"
+          case "${DEV}" in
+            *-dev) ;;
+            *) DEV="${DEV}-dev" ;;
+          esac
+          case "${PROD}" in
+            *-prod) PROD="${PROD%-prod}" ;;
+          esac
+          # Prod uses {base} (e.g. pmo-roadmap.ibabcdhub.com), not {base}-prod.
+          echo "github_repository_name=${BASE}" >> "$GITHUB_OUTPUT"
+          echo "github_repository_name_dev=${DEV}" >> "$GITHUB_OUTPUT"
+          echo "github_repository_name_prod=${PROD}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Terraform project names"
+            echo ""
+            echo "| Environment | project-name passed to ABCD |"
+            echo "|-------------|------------------------------|"
+            echo "| dev | \`${DEV}\` |"
+            echo "| prod | \`${PROD}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  infra-environment-placeholder:
+    name: Infra environment router (placeholder)
+    needs: resolve-project-name
+    runs-on: ubuntu-latest
+    outputs:
+      deploy_dev: ${{ steps.route.outputs.deploy_dev }}
+      deploy_prod: ${{ steps.route.outputs.deploy_prod }}
+    steps:
+      - name: Route dev/prod infra deployments
+        id: route
+        env:
+          IS_DEV: ${{ inputs.isDev }}
+          IS_PROD: ${{ inputs.isProd }}
+          ENV: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          DEPLOY_DEV=false
+          DEPLOY_PROD=false
+          if [ "${IS_DEV}" = "true" ]; then
+            DEPLOY_DEV=true
+          fi
+          if [ "${IS_PROD}" = "true" ]; then
+            DEPLOY_PROD=true
+          fi
+          # workflow_call legacy: derive from environment when booleans were not passed
+          if [ "${DEPLOY_DEV}" = "false" ] && [ "${DEPLOY_PROD}" = "false" ]; then
+            case "${ENV}" in
+              prod) DEPLOY_DEV=false; DEPLOY_PROD=true ;;
+              both) DEPLOY_DEV=true; DEPLOY_PROD=true ;;
+              *) DEPLOY_DEV=true; DEPLOY_PROD=false ;;
+            esac
+          fi
+          if [ "${DEPLOY_DEV}" != "true" ] && [ "${DEPLOY_PROD}" != "true" ]; then
+            echo "::warning::Neither dev nor prod selected — no infra environments will deploy."
+          fi
+          echo "deploy_dev=${DEPLOY_DEV}" >> "$GITHUB_OUTPUT"
+          echo "deploy_prod=${DEPLOY_PROD}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Infra environments"
+            echo ""
+            echo "| Environment | Deploy |"
+            echo "|-------------|--------|"
+            echo "| dev | ${DEPLOY_DEV} |"
+            echo "| prod | ${DEPLOY_PROD} |"
+            echo ""
+            echo "_Extend this job with environment-specific gates or approvals before prod deploy._"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  read-sharepoint:
+    name: Read SharePoint deployment gates
+    needs: [resolve-project-name]
+    runs-on: ubuntu-latest
+    outputs:
+      skip_infra_dev: ${{ steps.sp.outputs.skip_infra_dev }}
+      skip_infra_prod: ${{ steps.sp.outputs.skip_infra_prod }}
+      skip_okta_dev: ${{ steps.sp.outputs.skip_okta_dev }}
+      skip_okta_prod: ${{ steps.sp.outputs.skip_okta_prod }}
+      skip_infra: ${{ steps.sp.outputs.skip_infra }}
+      skip_okta: ${{ steps.sp.outputs.skip_okta }}
+      infra_run_id_dev: ${{ steps.sp.outputs.infra_run_id_dev }}
+      infra_run_id_prod: ${{ steps.sp.outputs.infra_run_id_prod }}
+      infra_run_id: ${{ steps.sp.outputs.infra_run_id }}
+      dev_live_url: ${{ steps.sp.outputs.dev_live_url }}
+      prod_live_url: ${{ steps.sp.outputs.prod_live_url }}
+      dev_upstream_url: ${{ steps.sp.outputs.dev_upstream_url }}
+      prod_upstream_url: ${{ steps.sp.outputs.prod_upstream_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Fetch InfraSuccess / OktaSuccess from SharePoint
+        id: sp
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs['deployment-id'] || inputs.APP_LOOKUP_ID }}
+          SP_FIELD_INFRA_SUCCESS_DEV:      ${{ vars.SP_FIELD_INFRA_SUCCESS_DEV || 'InfraSuccessDev' }}
+          SP_FIELD_INFRA_SUCCESS_PROD:     ${{ vars.SP_FIELD_INFRA_SUCCESS_PROD || 'InfraSuccessProd' }}
+          SP_FIELD_OKTA_SUCCESS_DEV:       ${{ vars.SP_FIELD_OKTA_SUCCESS_DEV || 'OktaSuccessDev' }}
+          SP_FIELD_OKTA_SUCCESS_PROD:      ${{ vars.SP_FIELD_OKTA_SUCCESS_PROD || 'OktaSuccessProd' }}
+          SP_FIELD_INFRA_RUN_ID_DEV:       ${{ vars.SP_FIELD_INFRA_RUN_ID_DEV || 'InfraRunIdDev' }}
+          SP_FIELD_INFRA_RUN_ID_PROD:      ${{ vars.SP_FIELD_INFRA_RUN_ID_PROD || 'InfraRunIdProd' }}
+          SP_FIELD_INFRA_SUCCESS:          ${{ vars.SP_FIELD_INFRA_SUCCESS || 'InfraSuccess' }}
+          SP_FIELD_OKTA_SUCCESS:           ${{ vars.SP_FIELD_OKTA_SUCCESS || 'OktaSuccess' }}
+          SP_FIELD_INFRA_RUN_ID:           ${{ vars.SP_FIELD_INFRA_RUN_ID || 'InfraRunId' }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-fetch-deployment.sh
+          .github/scripts/sharepoint-fetch-deployment.sh
+
+      - name: Log provision gates
+        run: |
+          {
+            echo "## SharePoint provision gates"
+            echo ""
+            echo "| Gate | Skip provision |"
+            echo "|------|----------------|"
+            echo "| Infra skip dev (\`InfraSuccessDev\` + run id) | \`${{ steps.sp.outputs.skip_infra_dev }}\` |"
+            echo "| Infra skip prod (\`InfraSuccessProd\` + run id) | \`${{ steps.sp.outputs.skip_infra_prod }}\` |"
+            echo "| Okta skip dev | \`${{ steps.sp.outputs.skip_okta_dev }}\` |"
+            echo "| Okta skip prod | \`${{ steps.sp.outputs.skip_okta_prod }}\` |"
+            echo "| InfraRunIdDev | \`${{ steps.sp.outputs.infra_run_id_dev || '(empty)' }}\` |"
+            echo "| InfraRunIdProd | \`${{ steps.sp.outputs.infra_run_id_prod || '(empty)' }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  resolve-skipped-infra:
+    name: Resolve infra targets (per-env InfraSuccess)
+    needs: [resolve-project-name, infra-environment-placeholder, read-sharepoint]
+    if: >-
+      needs.read-sharepoint.outputs.skip_infra_dev == 'true' ||
+      needs.read-sharepoint.outputs.skip_infra_prod == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      dev_frontend_bucket_id: ${{ steps.dev.outputs.frontend_bucket_id }}
+      dev_cloudfront_distribution_id: ${{ steps.dev.outputs.frontend_cloudfront_distribution_id }}
+      dev_frontend_site_url: ${{ steps.dev.outputs.frontend_site_url }}
+      dev_frontend_cloudfront_url: ${{ steps.dev.outputs.frontend_cloudfront_url }}
+      dev_frontend_cloudfront_domain_name: ${{ steps.dev.outputs.frontend_cloudfront_domain_name }}
+      dev_frontend_custom_domain_name: ${{ steps.dev.outputs.frontend_custom_domain_name }}
+      prod_frontend_bucket_id: ${{ steps.prod.outputs.frontend_bucket_id }}
+      prod_cloudfront_distribution_id: ${{ steps.prod.outputs.frontend_cloudfront_distribution_id }}
+      prod_frontend_site_url: ${{ steps.prod.outputs.frontend_site_url }}
+      prod_frontend_cloudfront_url: ${{ steps.prod.outputs.frontend_cloudfront_url }}
+      prod_frontend_cloudfront_domain_name: ${{ steps.prod.outputs.frontend_cloudfront_domain_name }}
+      prod_frontend_custom_domain_name: ${{ steps.prod.outputs.frontend_custom_domain_name }}
+      dev_backend_ecr_repository_url: ${{ steps.dev.outputs.backend_ecr_repository_url }}
+      dev_backend_ecs_cluster_name: ${{ steps.dev.outputs.backend_ecs_cluster_name }}
+      dev_backend_ecs_service_name: ${{ steps.dev.outputs.backend_ecs_service_name }}
+      dev_backend_api_public_url: ${{ steps.dev.outputs.backend_api_public_url }}
+      dev_backend_route53_alb_alias_fqdn: ${{ steps.dev.outputs.backend_route53_alb_alias_fqdn }}
+      dev_backend_alb_dns_name: ${{ steps.dev.outputs.backend_alb_dns_name }}
+      dev_backend_api_subdomain: ${{ steps.dev.outputs.backend_api_subdomain }}
+      prod_backend_ecr_repository_url: ${{ steps.prod.outputs.backend_ecr_repository_url }}
+      prod_backend_ecs_cluster_name: ${{ steps.prod.outputs.backend_ecs_cluster_name }}
+      prod_backend_ecs_service_name: ${{ steps.prod.outputs.backend_ecs_service_name }}
+      prod_backend_api_public_url: ${{ steps.prod.outputs.backend_api_public_url }}
+      prod_backend_route53_alb_alias_fqdn: ${{ steps.prod.outputs.backend_route53_alb_alias_fqdn }}
+      prod_backend_alb_dns_name: ${{ steps.prod.outputs.backend_alb_dns_name }}
+      prod_backend_api_subdomain: ${{ steps.prod.outputs.backend_api_subdomain }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/scripts/resolve-infra-handoff.sh
+            .github/scripts/gh-read-infra-outputs.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve dev infra handoff
+        id: dev
+        if: >-
+          needs.infra-environment-placeholder.outputs.deploy_dev == 'true' &&
+          needs.read-sharepoint.outputs.skip_infra_dev == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INFRA_RUN_ID: ${{ needs.read-sharepoint.outputs.infra_run_id_dev || needs.read-sharepoint.outputs.infra_run_id || github.run_id }}
+          INFRA_ENVIRONMENT: dev
+          INFRA_PROJECT_NAME: ${{ needs.resolve-project-name.outputs.github_repository_name_dev }}
+          FALLBACK_S3_BUCKET: ${{ vars.AWS_S3_BUCKET_DEV }}
+          REQUIRE_FRONTEND_BUCKET: ${{ inputs['has-frontend'] == 'true' && inputs['has-backend'] != 'true' && inputs['backend-required'] != 'true' }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/resolve-infra-handoff.sh
+          .github/scripts/resolve-infra-handoff.sh
+
+      - name: Resolve prod infra handoff
+        id: prod
+        if: >-
+          needs.infra-environment-placeholder.outputs.deploy_prod == 'true' &&
+          needs.read-sharepoint.outputs.skip_infra_prod == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INFRA_RUN_ID: ${{ needs.read-sharepoint.outputs.infra_run_id_prod || needs.read-sharepoint.outputs.infra_run_id || github.run_id }}
+          INFRA_ENVIRONMENT: prod
+          INFRA_PROJECT_NAME: ${{ needs.resolve-project-name.outputs.github_repository_name_prod }}
+          FALLBACK_S3_BUCKET: ${{ vars.AWS_S3_BUCKET_PROD }}
+          REQUIRE_FRONTEND_BUCKET: ${{ inputs['has-frontend'] == 'true' && inputs['has-backend'] != 'true' && inputs['backend-required'] != 'true' }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/resolve-infra-handoff.sh
+          .github/scripts/resolve-infra-handoff.sh
+
+  frontend-dev:
+    needs: [resolve-project-name, infra-environment-placeholder, read-sharepoint]
+    if: >-
+      needs.read-sharepoint.outputs.skip_infra_dev != 'true' &&
+      needs.infra-environment-placeholder.outputs.deploy_dev == 'true' &&
+      inputs['has-frontend'] == 'true' &&
+      inputs['has-backend'] != 'true' &&
+      inputs['backend-required'] != 'true'
+    name: Infra (frontend — dev)
+    uses: ./.github/workflows/infra-provision-frontend.yml
+    with:
+      app-type: ${{ inputs['app-type'] }}
+      environment: dev
+      github-repository-name: ${{ needs.resolve-project-name.outputs.github_repository_name_dev }}
+      has-frontend: ${{ inputs['has-frontend'] }}
+    secrets: inherit
+
+  frontend-prod:
+    needs: [resolve-project-name, infra-environment-placeholder, read-sharepoint]
+    if: >-
+      needs.read-sharepoint.outputs.skip_infra_prod != 'true' &&
+      needs.infra-environment-placeholder.outputs.deploy_prod == 'true' &&
+      inputs['has-frontend'] == 'true' &&
+      inputs['has-backend'] != 'true' &&
+      inputs['backend-required'] != 'true'
+    name: Infra (frontend — prod)
+    uses: ./.github/workflows/infra-provision-frontend.yml
+    with:
+      app-type: ${{ inputs['app-type'] }}
+      environment: prod
+      github-repository-name: ${{ needs.resolve-project-name.outputs.github_repository_name_prod }}
+      has-frontend: ${{ inputs['has-frontend'] }}
+    secrets: inherit
+
+  backend-dev:
+    needs: [resolve-project-name, infra-environment-placeholder, read-sharepoint]
+    if: >-
+      needs.read-sharepoint.outputs.skip_infra_dev != 'true' &&
+      needs.infra-environment-placeholder.outputs.deploy_dev == 'true' &&
+      (inputs['has-backend'] == 'true' || inputs['backend-required'] == 'true')
+    name: Infra (backend — dev)
+    uses: ./.github/workflows/infra-provision-backend.yml
+    with:
+      app-type: ${{ inputs['app-type'] }}
+      environment: dev
+      github-repository-name: ${{ needs.resolve-project-name.outputs.github_repository_name_dev }}
+      port: ${{ inputs.port }}
+      health-check-path: ${{ inputs['health-check-path'] }}
+      existing-secrets-manager-arn: ${{ inputs['existing-secrets-manager-arn'] }}
+      secrets-manager-required: ${{ inputs['secrets-manager-required'] }}
+      container-secret-keys: ${{ inputs['container-secret-keys'] }}
+    secrets: inherit
+
+  backend-prod:
+    needs: [resolve-project-name, infra-environment-placeholder, read-sharepoint]
+    if: >-
+      needs.read-sharepoint.outputs.skip_infra_prod != 'true' &&
+      needs.infra-environment-placeholder.outputs.deploy_prod == 'true' &&
+      (inputs['has-backend'] == 'true' || inputs['backend-required'] == 'true')
+    name: Infra (backend — prod)
+    uses: ./.github/workflows/infra-provision-backend.yml
+    with:
+      app-type: ${{ inputs['app-type'] }}
+      environment: prod
+      github-repository-name: ${{ needs.resolve-project-name.outputs.github_repository_name_prod }}
+      port: ${{ inputs.port }}
+      health-check-path: ${{ inputs['health-check-path'] }}
+      existing-secrets-manager-arn: ${{ inputs['existing-secrets-manager-arn'] }}
+      secrets-manager-required: ${{ inputs['secrets-manager-required'] }}
+      container-secret-keys: ${{ inputs['container-secret-keys'] }}
+    secrets: inherit
+
+  deploy-dev:
+    name: Deploy (CD — dev)
+    needs: [infra-environment-placeholder, read-sharepoint, resolve-skipped-infra, frontend-dev, backend-dev]
+    if: >-
+      needs.infra-environment-placeholder.outputs.deploy_dev == 'true' &&
+      always() && !failure() && !cancelled() &&
+      (
+        needs.read-sharepoint.outputs.skip_infra_dev == 'true' ||
+        (
+          (inputs['has-frontend'] == 'true' && inputs['has-backend'] != 'true' && inputs['backend-required'] != 'true' && needs.frontend-dev.result == 'success') ||
+          ((inputs['has-backend'] == 'true' || inputs['backend-required'] == 'true') && needs.backend-dev.result == 'success')
+        )
+      )
+    uses: ./.github/workflows/deploy-cd.yml
+    secrets: inherit
+    with:
+      s3_bucket_id: ${{ needs.frontend-dev.outputs.frontend_bucket_id || needs.resolve-skipped-infra.outputs.dev_frontend_bucket_id || vars.AWS_S3_BUCKET_DEV || '' }}
+      cloudfront_distribution_id: ${{ needs.frontend-dev.outputs.frontend_cloudfront_distribution_id || needs.resolve-skipped-infra.outputs.dev_cloudfront_distribution_id || vars.CLOUDFRONT_DISTRIBUTION_ID_DEV || '' }}
+      frontend_site_url: ${{ needs.frontend-dev.outputs.frontend_site_url || needs.resolve-skipped-infra.outputs.dev_frontend_site_url || needs.read-sharepoint.outputs.dev_live_url || '' }}
+      frontend_cloudfront_url: ${{ needs.frontend-dev.outputs.frontend_cloudfront_url || needs.resolve-skipped-infra.outputs.dev_frontend_cloudfront_url || '' }}
+      frontend_cloudfront_domain_name: ${{ needs.frontend-dev.outputs.frontend_cloudfront_domain_name || needs.resolve-skipped-infra.outputs.dev_frontend_cloudfront_domain_name || '' }}
+      frontend_custom_domain_name: ${{ needs.frontend-dev.outputs.frontend_custom_domain_name || needs.resolve-skipped-infra.outputs.dev_frontend_custom_domain_name || '' }}
+      ecr_repository_url: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_ecr_repository_url || needs.resolve-skipped-infra.outputs.dev_backend_ecr_repository_url || '' }}
+      ecs_cluster_name: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_ecs_cluster_name || needs.resolve-skipped-infra.outputs.dev_backend_ecs_cluster_name || '' }}
+      ecs_service_name: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_ecs_service_name || needs.resolve-skipped-infra.outputs.dev_backend_ecs_service_name || '' }}
+      backend_api_public_url: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_api_public_url || needs.resolve-skipped-infra.outputs.dev_backend_api_public_url || '' }}
+      backend_route53_alb_alias_fqdn: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_route53_alb_alias_fqdn || needs.resolve-skipped-infra.outputs.dev_backend_route53_alb_alias_fqdn || '' }}
+      backend_alb_dns_name: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_alb_dns_name || needs.resolve-skipped-infra.outputs.dev_backend_alb_dns_name || '' }}
+      backend_api_subdomain: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_api_subdomain || needs.resolve-skipped-infra.outputs.dev_backend_api_subdomain || '' }}
+      deployment-id: ${{ inputs['deployment-id'] }}
+      APP_LOOKUP_ID: ${{ inputs.APP_LOOKUP_ID || inputs['deployment-id'] }}
+      environment: dev
+      base-branch: ${{ inputs['base-branch'] }}
+
+  deploy-prod:
+    name: Deploy (CD — prod)
+    needs: [infra-environment-placeholder, read-sharepoint, resolve-skipped-infra, frontend-prod, backend-prod]
+    if: >-
+      needs.infra-environment-placeholder.outputs.deploy_prod == 'true' &&
+      always() && !failure() && !cancelled() &&
+      (
+        needs.read-sharepoint.outputs.skip_infra_prod == 'true' ||
+        (
+          (inputs['has-frontend'] == 'true' && inputs['has-backend'] != 'true' && inputs['backend-required'] != 'true' && needs.frontend-prod.result == 'success') ||
+          ((inputs['has-backend'] == 'true' || inputs['backend-required'] == 'true') && needs.backend-prod.result == 'success')
+        )
+      )
+    uses: ./.github/workflows/deploy-cd.yml
+    secrets: inherit
+    with:
+      s3_bucket_id: ${{ needs.frontend-prod.outputs.frontend_bucket_id || needs.resolve-skipped-infra.outputs.prod_frontend_bucket_id || vars.AWS_S3_BUCKET_PROD || '' }}
+      cloudfront_distribution_id: ${{ needs.frontend-prod.outputs.frontend_cloudfront_distribution_id || needs.resolve-skipped-infra.outputs.prod_cloudfront_distribution_id || vars.CLOUDFRONT_DISTRIBUTION_ID_PROD || '' }}
+      frontend_site_url: ${{ needs.frontend-prod.outputs.frontend_site_url || needs.resolve-skipped-infra.outputs.prod_frontend_site_url || needs.read-sharepoint.outputs.prod_live_url || '' }}
+      frontend_cloudfront_url: ${{ needs.frontend-prod.outputs.frontend_cloudfront_url || needs.resolve-skipped-infra.outputs.prod_frontend_cloudfront_url || '' }}
+      frontend_cloudfront_domain_name: ${{ needs.frontend-prod.outputs.frontend_cloudfront_domain_name || needs.resolve-skipped-infra.outputs.prod_frontend_cloudfront_domain_name || '' }}
+      frontend_custom_domain_name: ${{ needs.frontend-prod.outputs.frontend_custom_domain_name || needs.resolve-skipped-infra.outputs.prod_frontend_custom_domain_name || '' }}
+      ecr_repository_url: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_ecr_repository_url || needs.resolve-skipped-infra.outputs.prod_backend_ecr_repository_url || '' }}
+      ecs_cluster_name: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_ecs_cluster_name || needs.resolve-skipped-infra.outputs.prod_backend_ecs_cluster_name || '' }}
+      ecs_service_name: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_ecs_service_name || needs.resolve-skipped-infra.outputs.prod_backend_ecs_service_name || '' }}
+      backend_api_public_url: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_api_public_url || needs.resolve-skipped-infra.outputs.prod_backend_api_public_url || '' }}
+      backend_route53_alb_alias_fqdn: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_route53_alb_alias_fqdn || needs.resolve-skipped-infra.outputs.prod_backend_route53_alb_alias_fqdn || '' }}
+      backend_alb_dns_name: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_alb_dns_name || needs.resolve-skipped-infra.outputs.prod_backend_alb_dns_name || '' }}
+      backend_api_subdomain: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_api_subdomain || needs.resolve-skipped-infra.outputs.prod_backend_api_subdomain || '' }}
+      deployment-id: ${{ inputs['deployment-id'] }}
+      APP_LOOKUP_ID: ${{ inputs.APP_LOOKUP_ID || inputs['deployment-id'] }}
+      environment: prod
+      base-branch: ${{ inputs['base-branch'] }}
+
+  sharepoint-infra-success-dev:
+    name: SharePoint — InfraSuccess (dev)
+    needs:
+      - read-sharepoint
+      - infra-environment-placeholder
+      - frontend-dev
+      - backend-dev
+      - deploy-dev
+    if: |
+      needs.read-sharepoint.outputs.skip_infra_dev != 'true' &&
+      needs.infra-environment-placeholder.outputs.deploy_dev == 'true' &&
+      inputs['deployment-id'] != '' &&
+      always() && !failure() && !cancelled() &&
+      needs.deploy-dev.result == 'success' &&
+      (
+        (inputs['has-frontend'] == 'true' && inputs['has-backend'] != 'true' && inputs['backend-required'] != 'true' && needs.frontend-dev.result == 'success') ||
+        ((inputs['has-backend'] == 'true' || inputs['backend-required'] == 'true') && needs.backend-dev.result == 'success')
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set InfraSuccessDev=yes and InfraRunIdDev
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs['deployment-id'] || inputs.APP_LOOKUP_ID }}
+          SP_FIELD_INFRA_SUCCESS_DEV:      ${{ vars.SP_FIELD_INFRA_SUCCESS_DEV || 'InfraSuccessDev' }}
+          SP_FIELD_INFRA_RUN_ID_DEV:       ${{ vars.SP_FIELD_INFRA_RUN_ID_DEV || 'InfraRunIdDev' }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-update-deployment.sh
+          SUCCESS_FIELD="${SP_FIELD_INFRA_SUCCESS_DEV:-InfraSuccessDev}"
+          RUN_FIELD="${SP_FIELD_INFRA_RUN_ID_DEV:-InfraRunIdDev}"
+          .github/scripts/sharepoint-update-deployment.sh \
+            "${SUCCESS_FIELD}=yes" \
+            "${RUN_FIELD}=${{ github.run_id }}"
+          echo "::notice::SharePoint ${SUCCESS_FIELD}=yes ${RUN_FIELD}=${{ github.run_id }} — next run skips dev Terraform."
+
+  sharepoint-infra-success-prod:
+    name: SharePoint — InfraSuccess (prod)
+    needs:
+      - read-sharepoint
+      - infra-environment-placeholder
+      - frontend-prod
+      - backend-prod
+      - deploy-prod
+    if: |
+      needs.read-sharepoint.outputs.skip_infra_prod != 'true' &&
+      needs.infra-environment-placeholder.outputs.deploy_prod == 'true' &&
+      inputs['deployment-id'] != '' &&
+      always() && !failure() && !cancelled() &&
+      needs.deploy-prod.result == 'success' &&
+      (
+        (inputs['has-frontend'] == 'true' && inputs['has-backend'] != 'true' && inputs['backend-required'] != 'true' && needs.frontend-prod.result == 'success') ||
+        ((inputs['has-backend'] == 'true' || inputs['backend-required'] == 'true') && needs.backend-prod.result == 'success')
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set InfraSuccessProd=yes and InfraRunIdProd
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs['deployment-id'] || inputs.APP_LOOKUP_ID }}
+          SP_FIELD_INFRA_SUCCESS_PROD:     ${{ vars.SP_FIELD_INFRA_SUCCESS_PROD || 'InfraSuccessProd' }}
+          SP_FIELD_INFRA_RUN_ID_PROD:      ${{ vars.SP_FIELD_INFRA_RUN_ID_PROD || 'InfraRunIdProd' }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-update-deployment.sh
+          SUCCESS_FIELD="${SP_FIELD_INFRA_SUCCESS_PROD:-InfraSuccessProd}"
+          RUN_FIELD="${SP_FIELD_INFRA_RUN_ID_PROD:-InfraRunIdProd}"
+          .github/scripts/sharepoint-update-deployment.sh \
+            "${SUCCESS_FIELD}=yes" \
+            "${RUN_FIELD}=${{ github.run_id }}"
+          echo "::notice::SharePoint ${SUCCESS_FIELD}=yes ${RUN_FIELD}=${{ github.run_id }} — next run skips prod Terraform."
+
+  publish-env-status:
+    name: Publish per-env deploy status
+    needs:
+      - read-sharepoint
+      - infra-environment-placeholder
+      - deploy-dev
+      - deploy-prod
+      - sharepoint-infra-success-dev
+      - sharepoint-infra-success-prod
+    if: always()
+    runs-on: ubuntu-latest
+    outputs:
+      deploy_dev_succeeded: ${{ steps.status.outputs.deploy_dev_succeeded }}
+      deploy_prod_succeeded: ${{ steps.status.outputs.deploy_prod_succeeded }}
+      infra_run_id_dev: ${{ steps.status.outputs.infra_run_id_dev }}
+      infra_run_id_prod: ${{ steps.status.outputs.infra_run_id_prod }}
+      infra_run_id: ${{ steps.status.outputs.infra_run_id }}
+    steps:
+      - id: status
+        env:
+          DEPLOY_DEV_FLAG: ${{ needs.infra-environment-placeholder.outputs.deploy_dev }}
+          DEPLOY_PROD_FLAG: ${{ needs.infra-environment-placeholder.outputs.deploy_prod }}
+          DEPLOY_DEV_RESULT: ${{ needs.deploy-dev.result }}
+          DEPLOY_PROD_RESULT: ${{ needs.deploy-prod.result }}
+          SKIP_INFRA_DEV: ${{ needs.read-sharepoint.outputs.skip_infra_dev }}
+          SKIP_INFRA_PROD: ${{ needs.read-sharepoint.outputs.skip_infra_prod }}
+          SP_RUN_DEV: ${{ needs.read-sharepoint.outputs.infra_run_id_dev }}
+          SP_RUN_PROD: ${{ needs.read-sharepoint.outputs.infra_run_id_prod }}
+          SP_RUN_LEGACY: ${{ needs.read-sharepoint.outputs.infra_run_id }}
+        run: |
+          set -euo pipefail
+          DEV_OK=false
+          PROD_OK=false
+          if [ "${DEPLOY_DEV_FLAG}" = "true" ] && [ "${DEPLOY_DEV_RESULT}" = "success" ]; then
+            DEV_OK=true
+          fi
+          if [ "${DEPLOY_PROD_FLAG}" = "true" ] && [ "${DEPLOY_PROD_RESULT}" = "success" ]; then
+            PROD_OK=true
+          fi
+          IRD="${SP_RUN_DEV}"
+          IRP="${SP_RUN_PROD}"
+          if [ "${DEV_OK}" = "true" ] && [ "${SKIP_INFRA_DEV}" != "true" ]; then
+            IRD="${{ github.run_id }}"
+          fi
+          if [ "${PROD_OK}" = "true" ] && [ "${SKIP_INFRA_PROD}" != "true" ]; then
+            IRP="${{ github.run_id }}"
+          fi
+          IR_COMBINED="${IRD}"
+          if [ -z "${IR_COMBINED}" ] || [ "${IR_COMBINED}" = "null" ]; then
+            IR_COMBINED="${IRP}"
+          fi
+          if [ -z "${IR_COMBINED}" ] || [ "${IR_COMBINED}" = "null" ]; then
+            IR_COMBINED="${SP_RUN_LEGACY}"
+          fi
+          if [ -z "${IR_COMBINED}" ] || [ "${IR_COMBINED}" = "null" ]; then
+            IR_COMBINED="${{ github.run_id }}"
+          fi
+          {
+            echo "deploy_dev_succeeded=${DEV_OK}"
+            echo "deploy_prod_succeeded=${PROD_OK}"
+            echo "infra_run_id_dev=${IRD}"
+            echo "infra_run_id_prod=${IRP}"
+            echo "infra_run_id=${IR_COMBINED}"
+          } >> "${GITHUB_OUTPUT}"
+
+  public-url:
+    name: "Public app link"
+    needs:
+      - read-sharepoint
+      - resolve-project-name
+      - deploy-dev
+      - deploy-prod
+      - frontend-dev
+      - frontend-prod
+      - backend-dev
+      - backend-prod
+      - resolve-skipped-infra
+      - publish-env-status
+    if: always()
+    runs-on: ubuntu-latest
+    outputs:
+      run_id: ${{ steps.infra_run_meta.outputs.run_id }}
+    steps:
+      # Always checkout: handoff enrich + upload run even when deployment-id is empty.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Expose workflow run id (Okta / gh run download)
+        id: infra_run_meta
+        if: always()
+        run: |
+          set -euo pipefail
+          RID="${{ needs.publish-env-status.outputs.infra_run_id || github.run_id }}"
+          echo "run_id=${RID}" >> "$GITHUB_OUTPUT"
+          echo "::notice::Workflow run_id output for handoff/Okta: ${RID}"
+
+      - name: Write public URL (job summary + notice)
+        if: always()
+        env:
+          U_DEV: ${{ needs.deploy-dev.outputs.public_url }}
+          U_PROD: ${{ needs.deploy-prod.outputs.public_url }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Public app URL"
+            echo ""
+            if [ -n "${U_DEV:-}" ]; then
+              echo "**dev:** ${U_DEV}"
+            fi
+            if [ -n "${U_PROD:-}" ]; then
+              echo "**prod:** ${U_PROD}"
+            fi
+            if [ -z "${U_DEV:-}" ] && [ -z "${U_PROD:-}" ]; then
+              echo "_No URL from Deploy (CD). Open the **Deploy (CD)** nested job → tab **Summary**, or check infra Terraform outputs (site_url / cloudfront_url)._"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "${U_DEV:-}" ]; then
+            echo "::notice title=Public app URL (dev)::${U_DEV}"
+          fi
+          if [ -n "${U_PROD:-}" ]; then
+            echo "::notice title=Public app URL (prod)::${U_PROD}"
+          fi
+
+      - name: Enrich handoff (S3 / CloudFront IDs for redeploys)
+        id: handoff_enrich
+        if: >-
+          always() &&
+          inputs['has-frontend'] == 'true' &&
+          inputs['has-backend'] != 'true' &&
+          inputs['backend-required'] != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HANDOFF_RUN_ID: ${{ needs.publish-env-status.outputs.infra_run_id || github.run_id }}
+          BUCKET_DEV_IN: ${{ needs.frontend-dev.outputs.frontend_bucket_id || needs.resolve-skipped-infra.outputs.dev_frontend_bucket_id || vars.AWS_S3_BUCKET_DEV }}
+          BUCKET_PROD_IN: ${{ needs.frontend-prod.outputs.frontend_bucket_id || needs.resolve-skipped-infra.outputs.prod_frontend_bucket_id || vars.AWS_S3_BUCKET_PROD }}
+          CF_DIST_DEV_IN: ${{ needs.frontend-dev.outputs.frontend_cloudfront_distribution_id || needs.resolve-skipped-infra.outputs.dev_cloudfront_distribution_id || vars.CLOUDFRONT_DISTRIBUTION_ID_DEV }}
+          CF_DIST_PROD_IN: ${{ needs.frontend-prod.outputs.frontend_cloudfront_distribution_id || needs.resolve-skipped-infra.outputs.prod_cloudfront_distribution_id || vars.CLOUDFRONT_DISTRIBUTION_ID_PROD }}
+          PROJECT_DEV: ${{ needs.resolve-project-name.outputs.github_repository_name_dev }}
+          PROJECT_PROD: ${{ needs.resolve-project-name.outputs.github_repository_name_prod }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/gh-read-infra-outputs.sh
+          BUCKET_DEV="${BUCKET_DEV_IN}"
+          BUCKET_PROD="${BUCKET_PROD_IN}"
+          CF_DIST_DEV="${CF_DIST_DEV_IN}"
+          CF_DIST_PROD="${CF_DIST_PROD_IN}"
+          if [ -z "${BUCKET_DEV}" ] && [ -n "${HANDOFF_RUN_ID}" ]; then
+            HDIR="/tmp/handoff-enrich-dev"
+            rm -rf "${HDIR}" 2>/dev/null || true
+            if gh run download "${HANDOFF_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name infra-handoff -D "${HDIR}" 2>/dev/null \
+              && [ -f "${HDIR}/infra-handoff.json" ]; then
+              BUCKET_DEV="$(jq -r '.frontend_bucket_id_dev // .bucket_id_dev // empty' "${HDIR}/infra-handoff.json")"
+              CF_DIST_DEV="$(jq -r '.frontend_cloudfront_distribution_id_dev // .cloudfront_distribution_id_dev // empty' "${HDIR}/infra-handoff.json")"
+            fi
+            if [ -z "${BUCKET_DEV}" ]; then
+              INFRA_RUN_ID="${HANDOFF_RUN_ID}" INFRA_ENVIRONMENT=dev INFRA_PROJECT_NAME="${PROJECT_DEV}" \
+                FALLBACK_S3_BUCKET="${BUCKET_DEV_IN}" \
+                bash .github/scripts/gh-read-infra-outputs.sh >/tmp/gh-read-dev.log 2>&1 || true
+              BUCKET_DEV="$(grep '^  \[output\] frontend_bucket_id=' /tmp/gh-read-dev.log 2>/dev/null | tail -1 | sed 's/^  \[output\] frontend_bucket_id=//' || true)"
+              CF_DIST_DEV="$(grep '^  \[output\] frontend_cloudfront_distribution_id=' /tmp/gh-read-dev.log 2>/dev/null | tail -1 | sed 's/^  \[output\] frontend_cloudfront_distribution_id=//' || true)"
+            fi
+          fi
+          if [ -z "${BUCKET_PROD}" ] && [ -n "${HANDOFF_RUN_ID}" ]; then
+            INFRA_RUN_ID="${HANDOFF_RUN_ID}" INFRA_ENVIRONMENT=prod INFRA_PROJECT_NAME="${PROJECT_PROD}" \
+              FALLBACK_S3_BUCKET="${BUCKET_PROD_IN}" \
+              bash .github/scripts/gh-read-infra-outputs.sh >/tmp/gh-read-prod.log 2>&1 || true
+            BUCKET_PROD="$(grep '^  \[output\] frontend_bucket_id=' /tmp/gh-read-prod.log 2>/dev/null | tail -1 | sed 's/^  \[output\] frontend_bucket_id=//' || true)"
+            CF_DIST_PROD="$(grep '^  \[output\] frontend_cloudfront_distribution_id=' /tmp/gh-read-prod.log 2>/dev/null | tail -1 | sed 's/^  \[output\] frontend_cloudfront_distribution_id=//' || true)"
+          fi
+          {
+            echo "bucket_dev=${BUCKET_DEV}"
+            echo "bucket_prod=${BUCKET_PROD}"
+            echo "cf_dist_dev=${CF_DIST_DEV}"
+            echo "cf_dist_prod=${CF_DIST_PROD}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "handoff enrich — dev bucket=${BUCKET_DEV:-<empty>} prod bucket=${BUCKET_PROD:-<empty>}"
+
+      - name: Upload infra handoff (Okta / downstream)
+        if: always()
+        env:
+          LIVE_DEV: ${{ needs.deploy-dev.outputs.sharepoint_live_url || needs.deploy-dev.outputs.public_url || needs.read-sharepoint.outputs.dev_live_url }}
+          LIVE_PROD: ${{ needs.deploy-prod.outputs.sharepoint_live_url || needs.deploy-prod.outputs.public_url || needs.read-sharepoint.outputs.prod_live_url }}
+          CF_DEV: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_alb_dns_name || needs.resolve-skipped-infra.outputs.dev_backend_alb_dns_name || '' }}
+          CF_PROD: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_alb_dns_name || needs.resolve-skipped-infra.outputs.prod_backend_alb_dns_name || '' }}
+          BUCKET_DEV: ${{ steps.handoff_enrich.outputs.bucket_dev }}
+          BUCKET_PROD: ${{ steps.handoff_enrich.outputs.bucket_prod }}
+          CF_DIST_DEV: ${{ steps.handoff_enrich.outputs.cf_dist_dev }}
+          CF_DIST_PROD: ${{ steps.handoff_enrich.outputs.cf_dist_prod }}
+          BACKEND_API_DEV: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_api_public_url || needs.resolve-skipped-infra.outputs.dev_backend_api_public_url || '' }}
+          BACKEND_API_PROD: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_api_public_url || needs.resolve-skipped-infra.outputs.prod_backend_api_public_url || '' }}
+          BACKEND_ALB_DNS_DEV: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_alb_dns_name || needs.resolve-skipped-infra.outputs.dev_backend_alb_dns_name || '' }}
+          BACKEND_ALB_DNS_PROD: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_alb_dns_name || needs.resolve-skipped-infra.outputs.prod_backend_alb_dns_name || '' }}
+          BACKEND_ROUTE53_DEV: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_route53_alb_alias_fqdn || needs.resolve-skipped-infra.outputs.dev_backend_route53_alb_alias_fqdn || '' }}
+          BACKEND_ROUTE53_PROD: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_route53_alb_alias_fqdn || needs.resolve-skipped-infra.outputs.prod_backend_route53_alb_alias_fqdn || '' }}
+          BACKEND_SUB_DEV: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_api_subdomain || needs.resolve-skipped-infra.outputs.dev_backend_api_subdomain || '' }}
+          BACKEND_SUB_PROD: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_api_subdomain || needs.resolve-skipped-infra.outputs.prod_backend_api_subdomain || '' }}
+          BACKEND_ECR_DEV: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_ecr_repository_url || needs.resolve-skipped-infra.outputs.dev_backend_ecr_repository_url || '' }}
+          BACKEND_ECR_PROD: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_ecr_repository_url || needs.resolve-skipped-infra.outputs.prod_backend_ecr_repository_url || '' }}
+          BACKEND_CLUSTER_DEV: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_ecs_cluster_name || needs.resolve-skipped-infra.outputs.dev_backend_ecs_cluster_name || '' }}
+          BACKEND_CLUSTER_PROD: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_ecs_cluster_name || needs.resolve-skipped-infra.outputs.prod_backend_ecs_cluster_name || '' }}
+          BACKEND_SERVICE_DEV: ${{ needs.backend-dev.result == 'success' && needs.backend-dev.outputs.backend_ecs_service_name || needs.resolve-skipped-infra.outputs.dev_backend_ecs_service_name || '' }}
+          BACKEND_SERVICE_PROD: ${{ needs.backend-prod.result == 'success' && needs.backend-prod.outputs.backend_ecs_service_name || needs.resolve-skipped-infra.outputs.prod_backend_ecs_service_name || '' }}
+        run: |
+          set -euo pipefail
+          sanitize_upstream() {
+            local u="${1:-}"
+            u="${u#https://}"; u="${u#http://}"; u="${u%%/*}"
+            case "${u}" in
+              *.elb.amazonaws.com|*.cloudfront.net) printf 'https://%s' "${u}" ;;
+              *) printf '' ;;
+            esac
+          }
+          CF_DEV="$(sanitize_upstream "${CF_DEV:-}")"
+          CF_PROD="$(sanitize_upstream "${CF_PROD:-}")"
+          jq -n \
+            --arg live_dev "${LIVE_DEV:-}" \
+            --arg live_prod "${LIVE_PROD:-}" \
+            --arg cf_dev "${CF_DEV:-}" \
+            --arg cf_prod "${CF_PROD:-}" \
+            --arg bucket_dev "${BUCKET_DEV:-}" \
+            --arg bucket_prod "${BUCKET_PROD:-}" \
+            --arg cf_dist_dev "${CF_DIST_DEV:-}" \
+            --arg cf_dist_prod "${CF_DIST_PROD:-}" \
+            --arg backend_api_dev "${BACKEND_API_DEV:-}" \
+            --arg backend_api_prod "${BACKEND_API_PROD:-}" \
+            --arg backend_alb_dns_dev "${BACKEND_ALB_DNS_DEV:-}" \
+            --arg backend_alb_dns_prod "${BACKEND_ALB_DNS_PROD:-}" \
+            --arg backend_route53_dev "${BACKEND_ROUTE53_DEV:-}" \
+            --arg backend_route53_prod "${BACKEND_ROUTE53_PROD:-}" \
+            --arg backend_sub_dev "${BACKEND_SUB_DEV:-}" \
+            --arg backend_sub_prod "${BACKEND_SUB_PROD:-}" \
+            --arg backend_ecr_dev "${BACKEND_ECR_DEV:-}" \
+            --arg backend_ecr_prod "${BACKEND_ECR_PROD:-}" \
+            --arg backend_cluster_dev "${BACKEND_CLUSTER_DEV:-}" \
+            --arg backend_cluster_prod "${BACKEND_CLUSTER_PROD:-}" \
+            --arg backend_service_dev "${BACKEND_SERVICE_DEV:-}" \
+            --arg backend_service_prod "${BACKEND_SERVICE_PROD:-}" \
+            '{
+              frontend_site_url_dev: $live_dev,
+              frontend_site_url_prod: $live_prod,
+              sharepoint_live_url_dev: $live_dev,
+              sharepoint_live_url_prod: $live_prod,
+              sharepoint_upstream_url_dev: $cf_dev,
+              sharepoint_upstream_url_prod: $cf_prod,
+              public_url_dev: $live_dev,
+              public_url_prod: $live_prod,
+              upstream_url_dev: $cf_dev,
+              upstream_url_prod: $cf_prod,
+              frontend_bucket_id_dev: $bucket_dev,
+              frontend_bucket_id_prod: $bucket_prod,
+              bucket_id_dev: $bucket_dev,
+              bucket_id_prod: $bucket_prod,
+              frontend_cloudfront_distribution_id_dev: $cf_dist_dev,
+              frontend_cloudfront_distribution_id_prod: $cf_dist_prod,
+              cloudfront_distribution_id_dev: $cf_dist_dev,
+              cloudfront_distribution_id_prod: $cf_dist_prod,
+              backend_api_public_url_dev: $backend_api_dev,
+              backend_api_public_url_prod: $backend_api_prod,
+              backend_alb_dns_name_dev: $backend_alb_dns_dev,
+              backend_alb_dns_name_prod: $backend_alb_dns_prod,
+              backend_route53_alb_alias_fqdn_dev: $backend_route53_dev,
+              backend_route53_alb_alias_fqdn_prod: $backend_route53_prod,
+              backend_api_subdomain_dev: $backend_sub_dev,
+              backend_api_subdomain_prod: $backend_sub_prod,
+              backend_ecr_repository_url_dev: $backend_ecr_dev,
+              backend_ecr_repository_url_prod: $backend_ecr_prod,
+              ecr_repository_url_dev: $backend_ecr_dev,
+              ecr_repository_url_prod: $backend_ecr_prod,
+              backend_ecs_cluster_name_dev: $backend_cluster_dev,
+              backend_ecs_cluster_name_prod: $backend_cluster_prod,
+              ecs_cluster_name_dev: $backend_cluster_dev,
+              ecs_cluster_name_prod: $backend_cluster_prod,
+              backend_ecs_service_name_dev: $backend_service_dev,
+              backend_ecs_service_name_prod: $backend_service_prod,
+              ecs_service_name_dev: $backend_service_dev,
+              ecs_service_name_prod: $backend_service_prod
+            }' > /tmp/infra-handoff.json
+          cat /tmp/infra-handoff.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: infra-handoff
+          path: /tmp/infra-handoff.json
+          if-no-files-found: ignore

@@ -1,0 +1,78 @@
+name: "Create Temp Scan Branch"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Reusable workflow (workflow_call only) — called exclusively by orchestrator.yml.
+# Creates a temp-scan-<uuid> branch off a base branch and returns the branch
+# name + initial SHA to the caller.
+#
+# Outputs (available to calling workflow via needs.<job>.outputs.*):
+#   temp_branch  — e.g. temp-scan-a1b2c3d4-...
+#   initial_sha  — HEAD SHA at the moment the branch was created
+# ──────────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_call:
+    inputs:
+      base-branch:
+        required: true
+        type: string
+    outputs:
+      temp_branch:
+        description: "Name of the created temp branch"
+        value: ${{ jobs.create.outputs.temp_branch }}
+      initial_sha:
+        description: "HEAD SHA at branch-creation time"
+        value: ${{ jobs.create.outputs.initial_sha }}
+
+permissions:
+  contents: write   # push the new branch
+
+jobs:
+  create:
+    name: "Create Temp Branch"
+    runs-on: ubuntu-latest
+
+    outputs:
+      temp_branch: ${{ steps.branch.outputs.temp_branch }}
+      initial_sha: ${{ steps.branch.outputs.initial_sha }}
+
+    steps:
+      - name: Checkout base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base-branch }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push temp scan branch
+        id: branch
+        run: |
+          set -euo pipefail
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          UUID=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid)
+          UUID=$(echo "$UUID" | tr '[:upper:]' '[:lower:]')
+          TEMP_BRANCH="temp-scan-${UUID}"
+
+          git checkout -b "${TEMP_BRANCH}"
+          git push origin "${TEMP_BRANCH}"
+
+          INITIAL_SHA=$(git rev-parse HEAD)
+
+          echo "temp_branch=${TEMP_BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "initial_sha=${INITIAL_SHA}"  >> "$GITHUB_OUTPUT"
+          echo "✅ Created: ${TEMP_BRANCH} @ ${INITIAL_SHA}"
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Temp Branch Created"
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Base Branch | \`${{ inputs.base-branch }}\` |"
+            echo "| Temp Branch | \`${{ steps.branch.outputs.temp_branch }}\` |"
+            echo "| Initial SHA | \`${{ steps.branch.outputs.initial_sha }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

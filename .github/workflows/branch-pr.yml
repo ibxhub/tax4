@@ -1,0 +1,46 @@
+name: Apply Branch Protection
+
+on:
+  workflow_dispatch:
+    inputs:
+      target-repos:
+        description: "Comma-separated repos (org/repo)"
+        required: true
+        type: string
+      branch:
+        description: "Branch to protect"
+        required: false
+        default: "main"
+        type: string
+
+jobs:
+  protect:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Apply protection rules
+        env:
+          GH_TOKEN: ${{ secrets.BRANCH_PROTECTION_TOKEN }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -e
+
+          IFS=',' read -ra REPOS <<< "${{ inputs.target-repos }}"
+
+          for REPO in "${REPOS[@]}"; do
+            REPO=$(echo "$REPO" | xargs)
+
+            echo "Applying protection to $REPO on branch $BRANCH"
+
+            gh api \
+              -X PUT \
+              repos/$REPO/branches/$BRANCH/protection \
+              -H "Accept: application/vnd.github+json" \
+              -f required_status_checks.strict=true \
+              -f required_status_checks.contexts[]="Run Orchestrator" \
+              -f enforce_admins=true \
+              -f required_pull_request_reviews=null \
+              -f restrictions=null
+
+            echo "Done: $REPO"
+          done

@@ -1,0 +1,886 @@
+name: "🚀 Universal Deployment Pipeline (DEV)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployment-id:
+        description: "Optional SharePoint Deployment Item ID"
+        required: false
+        type: string
+      APP_LOOKUP_ID:
+        description: "Optional SharePoint App Lookup ID (overrides repo variable)"
+        required: false
+        type: string
+      s3_bucket_id:
+        description: "Optional S3 bucket (overrides repo variable when set)"
+        required: false
+        type: string
+        default: ""
+      cloudfront_distribution_id:
+        description: "Optional CloudFront distribution ID (overrides repo variable when set)"
+        required: false
+        type: string
+        default: ""
+      ecr_repository_url:
+        description: "Optional full ECR repository URL registry/repo (overrides vars + login-derived repo when set)"
+        required: false
+        type: string
+        default: ""
+      ecs_cluster_name:
+        description: "Optional ECS cluster (overrides repo variable when set)"
+        required: false
+        type: string
+        default: ""
+      ecs_service_name:
+        description: "Optional ECS service (overrides repo variable when set)"
+        required: false
+        type: string
+        default: ""
+      port:
+        description: "Application port (from aws-deployment-startergy; for reports / future health checks)"
+        required: false
+        type: string
+        default: ""
+      health-check-path:
+        description: "Health check path (from aws-deployment-startergy; for reports / future health checks)"
+        required: false
+        type: string
+        default: ""
+      frontend_site_url:
+        description: "Public site URL from infra (e.g. https://app.example.com) — shown in summary instead of invalidation API links"
+        required: false
+        type: string
+        default: ""
+      frontend_cloudfront_url:
+        description: "CloudFront URL from infra (e.g. https://dxxxx.cloudfront.net/) — fallback if site URL empty"
+        required: false
+        type: string
+        default: ""
+      frontend_cloudfront_domain_name:
+        description: "CloudFront domain from Terraform (e.g. dxxxx.cloudfront.net) — used for SharePoint when URL inputs empty"
+        required: false
+        type: string
+        default: ""
+      frontend_custom_domain_name:
+        description: "Custom domain from Terraform (e.g. app.example.com) — used for SharePoint when site URL empty"
+        required: false
+        type: string
+        default: ""
+      backend_api_public_url:
+        description: "Public API URL from backend infra (ECS/ALB) — used for react-bff-ecs deploys"
+        required: false
+        type: string
+        default: ""
+      backend_route53_alb_alias_fqdn:
+        description: "Route53 ALB alias target from backend infra — branded API host (live URL)"
+        required: false
+        type: string
+        default: ""
+      backend_alb_dns_name:
+        description: "ELB DNS name from backend infra (alb_dns_name) — SharePoint upstream (technical origin)"
+        required: false
+        type: string
+        default: ""
+      backend_api_subdomain:
+        description: "API subdomain from backend infra — SharePoint live URL fallback"
+        required: false
+        type: string
+        default: ""
+      base-branch:
+        description: "Branch to deploy (latest tip). Use after Copilot merge so deploy is not pinned to the workflow run SHA."
+        required: false
+        type: string
+        default: ""
+
+  workflow_call:
+    inputs:
+      deployment-id:
+        description: "Optional SharePoint deployment item ID (passthrough from caller); falls back to repo var"
+        required: false
+        type: string
+        default: ""
+      APP_LOOKUP_ID:
+        description: "Optional SharePoint app lookup ID (passthrough from caller); falls back to repo var"
+        required: false
+        type: string
+        default: ""
+      s3_bucket_id:
+        description: "S3 bucket for static / SPA deploy (from infra); falls back to repo vars when empty"
+        required: false
+        type: string
+        default: ""
+      cloudfront_distribution_id:
+        description: "CloudFront distribution ID for invalidation; falls back to repo vars when empty"
+        required: false
+        type: string
+        default: ""
+      ecr_repository_url:
+        description: "Full ECR image repository URL (registry/repo); falls back to vars + login when empty"
+        required: false
+        type: string
+        default: ""
+      ecs_cluster_name:
+        description: "ECS cluster for forced new deployment; falls back to repo vars when empty"
+        required: false
+        type: string
+        default: ""
+      ecs_service_name:
+        description: "ECS service name; falls back to repo vars when empty"
+        required: false
+        type: string
+        default: ""
+      port:
+        description: "Application port (from strategy chain); optional metadata"
+        required: false
+        type: string
+        default: ""
+      health-check-path:
+        description: "Health check path (from strategy chain); optional metadata"
+        required: false
+        type: string
+        default: ""
+      frontend_site_url:
+        description: "From infra frontend_site_url — human-readable app link for logs / summary"
+        required: false
+        type: string
+        default: ""
+      frontend_cloudfront_url:
+        description: "From infra frontend_cloudfront_url — used if site URL empty"
+        required: false
+        type: string
+        default: ""
+      frontend_cloudfront_domain_name:
+        description: "From infra frontend_cloudfront_domain_name (Terraform CloudFront domain)"
+        required: false
+        type: string
+        default: ""
+      frontend_custom_domain_name:
+        description: "From infra frontend_custom_domain_name (Terraform custom domain)"
+        required: false
+        type: string
+        default: ""
+      backend_api_public_url:
+        description: "From infra backend_api_public_url — browseable URL for BFF/ECS apps"
+        required: false
+        type: string
+        default: ""
+      backend_route53_alb_alias_fqdn:
+        description: "From infra backend_route53_alb_alias_fqdn — branded API host for SharePoint live URL"
+        required: false
+        type: string
+        default: ""
+      backend_alb_dns_name:
+        description: "From infra backend_alb_dns_name — ELB hostname for SharePoint upstream"
+        required: false
+        type: string
+        default: ""
+      backend_api_subdomain:
+        description: "From infra backend_api_subdomain — branded API host for SharePoint live URL"
+        required: false
+        type: string
+        default: ""
+      environment:
+        description: "Deployment environment (dev/prod) — patches DevLiveURL + UpstreamUrlDev (or prod pair)"
+        required: false
+        type: string
+        default: "dev"
+      base-branch:
+        description: "Branch to deploy (latest tip). Set by infra-provision after stack-analysis Copilot merge."
+        required: false
+        type: string
+        default: ""
+    outputs:
+      public_url:
+        description: "Browseable app URL when resolved (may be empty)."
+        value: ${{ jobs.deploy.outputs.public_url }}
+      sharepoint_upstream_url:
+        description: "CloudFront distribution URL for UpstreamUrl* SharePoint columns."
+        value: ${{ jobs.deploy.outputs.sharepoint_upstream_url }}
+      sharepoint_live_url:
+        description: "Custom domain URL for DevLiveURL / ProdLiveURL SharePoint columns."
+        value: ${{ jobs.deploy.outputs.sharepoint_live_url }}
+
+permissions:
+  contents: read
+  id-token: write
+  deployments: write
+
+concurrency:
+  # Separate dev/prod deploy runs (same ref) must not cancel each other.
+  group: deploy-${{ github.ref }}-${{ inputs.environment || 'dev' }}
+  cancel-in-progress: true
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+
+jobs:
+  deploy:
+    name: "Universal Deploy"
+    runs-on: ubuntu-latest
+    outputs:
+      public_url: ${{ steps.site.outputs.url }}
+      sharepoint_upstream_url: ${{ steps.sp_urls.outputs.upstream_url }}
+      sharepoint_live_url: ${{ steps.sp_urls.outputs.live_url }}
+
+    environment:
+      name: ${{ github.ref_name }}
+
+    steps:
+      # ─────────────────────────────────────────────
+      # 1. Initialization & Detection
+      # ─────────────────────────────────────────────
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          # Branch ref (not workflow run SHA) so Copilot merges on base-branch are included.
+          ref: ${{ inputs.base-branch || github.ref_name }}
+
+      - name: Detect Project Type
+        id: detect
+        shell: bash
+        env:
+          INPUT_PORT: ${{ inputs.port }}
+          INPUT_HEALTH: ${{ inputs['health-check-path'] }}
+        run: |
+          set -euo pipefail
+          echo "Detecting project type (via .github/scripts/detect-stack.sh)..."
+          bash .github/scripts/detect-stack.sh
+          echo "Detected type: $(grep '^project_type=' "${GITHUB_OUTPUT}" | tail -1 | cut -d= -f2-) (repo_shape=$(grep '^repo_shape=' "${GITHUB_OUTPUT}" | tail -1 | cut -d= -f2-))"
+          echo "Runtime from repo: go=$(grep '^go_version=' "${GITHUB_OUTPUT}" | tail -1 | cut -d= -f2-)/$(grep '^go_toolchain=' "${GITHUB_OUTPUT}" | tail -1 | cut -d= -f2-) node=$(grep '^node_version=' "${GITHUB_OUTPUT}" | tail -1 | cut -d= -f2-) python=$(grep '^python_version=' "${GITHUB_OUTPUT}" | tail -1 | cut -d= -f2-) java=$(grep '^java_version=' "${GITHUB_OUTPUT}" | tail -1 | cut -d= -f2-)"
+
+      - name: Validate Deployment Files
+        run: |
+          TYPE="${{ steps.detect.outputs.project_type }}"
+          if [[ "${TYPE}" == *"ecs"* ]]; then
+            bash .github/scripts/resolve-docker-build.sh
+          fi
+          if [ "${TYPE}" = "react-bff-ecs" ]; then
+            [ -f Dockerfile ] || exit 1
+            [ -f server/index.js ] || [ -f server/index.ts ] || exit 1
+          fi
+          if [[ "${TYPE}" == *"serverless"* ]]; then [ -f serverless.yml ] || exit 1; fi
+          if [[ "${TYPE}" == "helm-chart" ]]; then [ -f Chart.yaml ] || exit 1; fi
+          if [[ "${TYPE}" == "static-html-s3" || "${TYPE}" == "uploaded-html-site" ]]; then
+            find . \( -name node_modules -o -name .git \) -prune -o -type f \( -iname "*.html" -o -iname "*.htm" \) -print -quit | grep -q . || exit 1
+          fi
+
+      # Prefer infra workflow_call inputs. For workflow_call, only fall back to env-scoped repo vars
+      # (AWS_S3_BUCKET_DEV / AWS_S3_BUCKET_PROD), not the org-wide AWS_S3_BUCKET default.
+      - name: Resolve S3 and CloudFront
+        id: storage
+        if: steps.detect.outputs.project_type != 'az-func-node' && steps.detect.outputs.project_type != 'react-bff-ecs'
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          DEPLOY_ENV: ${{ inputs.environment || 'dev' }}
+          IN_S3: ${{ inputs.s3_bucket_id }}
+          IN_CF: ${{ inputs.cloudfront_distribution_id }}
+          DISPATCH_S3: ${{ github.event.inputs.s3_bucket_id }}
+          DISPATCH_CF: ${{ github.event.inputs.cloudfront_distribution_id }}
+          VAR_S3: ${{ vars.AWS_S3_BUCKET }}
+          VAR_S3_DEV: ${{ vars.AWS_S3_BUCKET_DEV }}
+          VAR_S3_PROD: ${{ vars.AWS_S3_BUCKET_PROD }}
+          VAR_CF: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+          VAR_CF_DEV: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID_DEV }}
+          VAR_CF_PROD: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID_PROD }}
+        run: |
+          set -euo pipefail
+          trim_one_line() {
+            printf '%s' "${1:-}" | head -n1 | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+          }
+          env_lc="$(printf '%s' "${DEPLOY_ENV}" | tr '[:upper:]' '[:lower:]')"
+          S3="$(trim_one_line "${IN_S3}")"
+          CF="$(trim_one_line "${IN_CF}")"
+          if [ -z "$S3" ] && [ "${EVENT}" = "workflow_dispatch" ]; then
+            S3="$(trim_one_line "${DISPATCH_S3:-}")"
+          fi
+          if [ -z "$CF" ] && [ "${EVENT}" = "workflow_dispatch" ]; then
+            CF="$(trim_one_line "${DISPATCH_CF:-}")"
+          fi
+          if [ -z "$S3" ]; then
+            case "${env_lc}" in
+              prod|production) S3="$(trim_one_line "${VAR_S3_PROD:-}")" ;;
+              *) S3="$(trim_one_line "${VAR_S3_DEV:-}")" ;;
+            esac
+          fi
+          if [ -z "$CF" ]; then
+            case "${env_lc}" in
+              prod|production) CF="$(trim_one_line "${VAR_CF_PROD:-}")" ;;
+              *) CF="$(trim_one_line "${VAR_CF_DEV:-}")" ;;
+            esac
+          fi
+          if [ -z "$S3" ] && [ "${EVENT}" != "workflow_call" ]; then
+            S3="$(trim_one_line "${VAR_S3:-}")"
+          fi
+          if [ -z "$CF" ] && [ "${EVENT}" != "workflow_call" ]; then
+            CF="$(trim_one_line "${VAR_CF:-}")"
+          fi
+          echo "s3_bucket=${S3}" >> "$GITHUB_OUTPUT"
+          echo "cloudfront_distribution_id=${CF}" >> "$GITHUB_OUTPUT"
+          echo "deploy_environment=${env_lc}" >> "$GITHUB_OUTPUT"
+          echo "Using S3 bucket for deploy (env=${env_lc}, non-secret): ${S3:-<empty>}"
+
+      - name: Require S3 for static frontend deploy types
+        if: |
+          steps.detect.outputs.project_type != 'az-func-node' &&
+          steps.detect.outputs.project_type != 'react-bff-ecs' &&
+          !(steps.detect.outputs.repo_shape == 'fullstack' && steps.detect.outputs.has_backend == 'true') &&
+          (steps.detect.outputs.project_type == 'react' ||
+           steps.detect.outputs.project_type == 'angular' ||
+           steps.detect.outputs.project_type == 'static-html-s3' ||
+           steps.detect.outputs.project_type == 'uploaded-html-site')
+        shell: bash
+        env:
+          DEPLOY_ENV: ${{ steps.storage.outputs.deploy_environment }}
+          S3: ${{ steps.storage.outputs.s3_bucket }}
+        run: |
+          set -euo pipefail
+          if [ -z "${S3}" ]; then
+            echo "::error::No S3 bucket for ${{ steps.detect.outputs.project_type }} (environment=${DEPLOY_ENV:-unknown}). Infra must pass s3_bucket_id (frontend_bucket_id). If Terraform had no resource changes, the frontend reusable workflow must still export outputs from state (terraform output). Manual runs: set workflow inputs or repo vars AWS_S3_BUCKET_DEV / AWS_S3_BUCKET_PROD."
+            exit 1
+          fi
+          env_lc="$(printf '%s' "${DEPLOY_ENV:-}" | tr '[:upper:]' '[:lower:]')"
+          case "${env_lc}" in
+            prod|production)
+              if printf '%s' "${S3}" | grep -qiE '(^|[^a-z0-9])dev([^a-z0-9]|$)|-dev\.|webhosting-s3-[^/]*-dev'; then
+                echo "::error::Prod deploy resolved a dev S3 bucket (${S3}). Re-run Infra (frontend — prod) with project-name {base} so Terraform uses prod state, or set vars.AWS_S3_BUCKET_PROD."
+                exit 1
+              fi
+              if printf '%s' "${S3}" | grep -qiE '(^|[^a-z0-9])prod([^a-z0-9]|$)|-prod\.|webhosting-s3-[^/]*-prod'; then
+                echo "::error::Prod deploy resolved a legacy -prod S3 bucket (${S3}). Re-run Infra (frontend — prod) with project-name {base} (e.g. pmo-roadmap, not pmo-roadmap-prod) on a branch that includes the prod naming fix, then redeploy."
+                exit 1
+              fi
+              ;;
+          esac
+
+      # ─────────────────────────────────────────────
+      # 2. Cloud Credentials & Runtimes
+      # ─────────────────────────────────────────────
+      - name: Configure AWS Credentials
+        if: steps.detect.outputs.project_type != 'az-func-node'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # create-invalidation prints a control-plane "Location" URL — that is not browseable. Resolve the real app URL here.
+      - name: Resolve public site URL
+        id: site
+        if: steps.detect.outputs.project_type != 'az-func-node'
+        continue-on-error: true
+        shell: bash
+        env:
+          PROJECT_TYPE: ${{ steps.detect.outputs.project_type }}
+          CF_DIST: ${{ steps.storage.outputs.cloudfront_distribution_id }}
+          SITE_IN: ${{ inputs.frontend_site_url }}
+          CF_URL_IN: ${{ inputs.frontend_cloudfront_url }}
+          BACKEND_URL_IN: ${{ inputs.backend_api_public_url }}
+        run: |
+          set -euo pipefail
+          trim() { printf '%s' "${1:-}" | head -n1 | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
+          url=""
+          if [ "${PROJECT_TYPE}" = "react-bff-ecs" ] || [[ "${PROJECT_TYPE}" == *ecs* ]]; then
+            url="$(trim "${BACKEND_URL_IN}")"
+          fi
+          [ -z "$url" ] && url="$(trim "${SITE_IN}")"
+          [ -z "$url" ] && url="$(trim "${CF_URL_IN}")"
+          if [ -z "$url" ] && [ -n "${CF_DIST:-}" ]; then
+            dn="$(aws cloudfront get-distribution --id "${CF_DIST}" --query 'Distribution.DomainName' --output text 2>/dev/null || true)"
+            dn="$(trim "${dn}")"
+            if [ -n "$dn" ] && [ "$dn" != "None" ]; then
+              url="https://${dn}/"
+            fi
+          fi
+          echo "url=${url}" >> "$GITHUB_OUTPUT"
+          if [ -n "$url" ]; then
+            echo "Public app URL (open in browser): ${url}"
+            echo "::notice title=Public app URL::${url}"
+          else
+            echo "No public URL yet — pass backend_api_public_url (ECS) or frontend_site_url / CloudFront from infra."
+          fi
+          echo "Table summary (Public URL, etc.): GitHub → this workflow run → this job → tab **Summary** (beside **Details**), or scroll below the job log."
+
+      # Frontend URL from Terraform (site_url / cloudfront_url) — used for SharePoint, not ECS API URL.
+      - name: Resolve frontend URL (Terraform)
+        id: frontend_url
+        if: steps.detect.outputs.project_type != 'az-func-node'
+        continue-on-error: true
+        shell: bash
+        env:
+          FRONTEND_SITE_URL: ${{ inputs.frontend_site_url }}
+          FRONTEND_CLOUDFRONT_URL: ${{ inputs.frontend_cloudfront_url }}
+          FRONTEND_CUSTOM_DOMAIN: ${{ inputs.frontend_custom_domain_name }}
+          FRONTEND_CLOUDFRONT_DOMAIN: ${{ inputs.frontend_cloudfront_domain_name }}
+          CLOUDFRONT_DISTRIBUTION_ID: ${{ steps.storage.outputs.cloudfront_distribution_id }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/resolve-frontend-url.sh
+          .github/scripts/resolve-frontend-url.sh
+
+      - name: Require ECS inputs for BFF / container deploy
+        if: >-
+          steps.detect.outputs.project_type == 'react-bff-ecs' ||
+          contains(steps.detect.outputs.project_type, 'ecs') ||
+          steps.detect.outputs.project_type == 'java-springboot' ||
+          steps.detect.outputs.project_type == 'dotnet-api' ||
+          (steps.detect.outputs.repo_shape == 'fullstack' && steps.detect.outputs.has_backend == 'true')
+        shell: bash
+        env:
+          IN_ECR: ${{ inputs.ecr_repository_url }}
+          IN_CLUSTER: ${{ inputs.ecs_cluster_name }}
+          IN_SERVICE: ${{ inputs.ecs_service_name }}
+          VAR_ECR: ${{ vars.ECR_REPO }}
+          VAR_CLUSTER: ${{ vars.ECS_CLUSTER }}
+          VAR_SERVICE: ${{ vars.ECS_SERVICE }}
+        run: |
+          set -euo pipefail
+          trim() { printf '%s' "${1:-}" | head -n1 | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
+          is_empty() {
+            local v
+            v="$(trim "${1:-}")"
+            [[ -z "${v}" || "${v}" == "null" ]]
+          }
+          ECR="$(trim "${IN_ECR}")"
+          CLUSTER="$(trim "${IN_CLUSTER}")"
+          SERVICE="$(trim "${IN_SERVICE}")"
+          if is_empty "${ECR}"; then ECR="$(trim "${VAR_ECR}")"; fi
+          if is_empty "${CLUSTER}"; then CLUSTER="$(trim "${VAR_CLUSTER}")"; fi
+          if is_empty "${SERVICE}"; then SERVICE="$(trim "${VAR_SERVICE}")"; fi
+          missing=""
+          is_empty "${ECR}" && missing="${missing} ecr_repository_url"
+          is_empty "${CLUSTER}" && missing="${missing} ecs_cluster_name"
+          is_empty "${SERVICE}" && missing="${missing} ecs_service_name"
+          if [ -n "${missing}" ]; then
+            echo "::error::Missing infra outputs for ECS deploy:${missing}. Run Infra (backend) first or set workflow inputs / repo vars (ECR_REPO, ECS_CLUSTER, ECS_SERVICE)." >&2
+            exit 1
+          fi
+          echo "ECS deploy targets resolved (ecr=${ECR}, cluster=${CLUSTER}, service=${SERVICE})"
+
+      - name: Validate backend infra scope (dev vs prod)
+        if: >-
+          steps.detect.outputs.project_type == 'react-bff-ecs' ||
+          contains(steps.detect.outputs.project_type, 'ecs') ||
+          steps.detect.outputs.project_type == 'java-springboot' ||
+          steps.detect.outputs.project_type == 'dotnet-api' ||
+          (steps.detect.outputs.repo_shape == 'fullstack' && steps.detect.outputs.has_backend == 'true')
+        shell: bash
+        env:
+          ENVIRONMENT: ${{ inputs.environment || 'dev' }}
+          BACKEND_ECR_REPOSITORY_URL: ${{ inputs.ecr_repository_url }}
+          BACKEND_ECS_CLUSTER_NAME: ${{ inputs.ecs_cluster_name }}
+          BACKEND_ECS_SERVICE_NAME: ${{ inputs.ecs_service_name }}
+          BACKEND_API_PUBLIC_URL: ${{ inputs.backend_api_public_url }}
+          BACKEND_ROUTE53_ALB_ALIAS_FQDN: ${{ inputs.backend_route53_alb_alias_fqdn }}
+          BACKEND_API_SUBDOMAIN: ${{ inputs.backend_api_subdomain }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/validate-backend-infra-outputs.sh
+
+      - name: Setup NodeJS
+        if: |
+          contains(steps.detect.outputs.project_type, 'react') ||
+          contains(steps.detect.outputs.project_type, 'angular') ||
+          contains(steps.detect.outputs.project_type, 'node') ||
+          contains(steps.detect.outputs.project_type, 'nextjs') ||
+          contains(steps.detect.outputs.project_type, 'az-func')
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.detect.outputs.node_version || '20' }}
+
+      - name: Setup Python
+        if: contains(steps.detect.outputs.project_type, 'python')
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ steps.detect.outputs.python_version || '3.12' }}
+
+      - name: Setup Go
+        if: contains(steps.detect.outputs.project_type, 'go')
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.detect.outputs.go_version || '1.22' }}
+          cache: true
+
+      - name: Setup Java
+        if: steps.detect.outputs.project_type == 'java-springboot'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ steps.detect.outputs.java_version || '21' }}
+
+      - name: Setup Terraform
+        if: steps.detect.outputs.project_type == 'terraform-module'
+        uses: hashicorp/setup-terraform@v3
+
+      # ─────────────────────────────────────────────
+      # 3. Deployment Logic (Frontend & Apps)
+      # ─────────────────────────────────────────────
+      - name: Deploy React App
+        if: >-
+          steps.detect.outputs.project_type == 'react' &&
+          !(steps.detect.outputs.repo_shape == 'fullstack' && steps.detect.outputs.has_backend == 'true')
+        env:
+          S3_BUCKET: ${{ steps.storage.outputs.s3_bucket }}
+          CLOUDFRONT_DIST_ID: ${{ steps.storage.outputs.cloudfront_distribution_id }}
+        run: |
+          if [ -f pnpm-lock.yaml ]; then npm install -g pnpm && pnpm install && pnpm build
+          elif [ -f yarn.lock ]; then yarn install && yarn build
+          else npm install && npm run build; fi
+          BUILD_DIR=$([ -d build ] && echo "build" || echo "dist")
+          aws s3 sync "$BUILD_DIR/" "s3://${S3_BUCKET}/" --delete
+          if [ -n "${CLOUDFRONT_DIST_ID:-}" ]; then
+            inv="$(aws cloudfront create-invalidation --distribution-id "$CLOUDFRONT_DIST_ID" --paths "/*" --no-cli-pager --output text --query 'Invalidation.Id' 2>/dev/null || true)"
+            echo "CloudFront invalidation started (id=${inv:-n/a}). Ignore any https://cloudfront.amazonaws.com/.../invalidation/... link from the API — use the Job summary 'Public URL' for the website."
+          fi
+
+      - name: Deploy Angular App
+        if: >-
+          steps.detect.outputs.project_type == 'angular' &&
+          !(steps.detect.outputs.repo_shape == 'fullstack' && steps.detect.outputs.has_backend == 'true')
+        env:
+          S3_BUCKET: ${{ steps.storage.outputs.s3_bucket }}
+          CLOUDFRONT_DIST_ID: ${{ steps.storage.outputs.cloudfront_distribution_id }}
+        run: |
+          npm install && npm run build
+          aws s3 sync dist/ "s3://${S3_BUCKET}/" --delete
+          if [ -n "${CLOUDFRONT_DIST_ID:-}" ]; then
+            inv="$(aws cloudfront create-invalidation --distribution-id "$CLOUDFRONT_DIST_ID" --paths "/*" --no-cli-pager --output text --query 'Invalidation.Id' 2>/dev/null || true)"
+            echo "CloudFront invalidation started (id=${inv:-n/a}). Ignore any https://cloudfront.amazonaws.com/.../invalidation/... link from the API — use the Job summary 'Public URL' for the website."
+          fi
+
+      - name: Deploy static HTML to S3
+        if: >-
+          (steps.detect.outputs.project_type == 'static-html-s3' ||
+           steps.detect.outputs.project_type == 'uploaded-html-site') &&
+          !(steps.detect.outputs.repo_shape == 'fullstack' && steps.detect.outputs.has_backend == 'true')
+        env:
+          S3_BUCKET: ${{ steps.storage.outputs.s3_bucket }}
+          CLOUDFRONT_DISTRIBUTION_ID: ${{ steps.storage.outputs.cloudfront_distribution_id }}
+          AWS_REGION: ${{ env.AWS_REGION }}
+        run: |
+          set -euo pipefail
+          FE_ROOT="${{ steps.detect.outputs.frontend_root }}"
+          if [ -z "${FE_ROOT}" ] || [ "${FE_ROOT}" = "." ] || [ "${FE_ROOT}" = "null" ]; then
+            if make -n deploy >/dev/null 2>&1; then
+              make deploy
+            else
+              echo "::error::Makefile must define a deploy target for static HTML (aws s3 sync/cp to s3://\${S3_BUCKET}/)."
+              exit 1
+            fi
+          elif [ -f "${FE_ROOT}/Makefile" ] && make -n -C "${FE_ROOT}" deploy >/dev/null 2>&1; then
+            make -C "${FE_ROOT}" deploy
+          elif make -n deploy >/dev/null 2>&1; then
+            make deploy
+          else
+            echo "::error::Makefile must define deploy (root Makefile or ${FE_ROOT}/Makefile)."
+            exit 1
+          fi
+
+      - name: Login to Amazon ECR
+        if: >-
+          contains(steps.detect.outputs.project_type, 'ecs') ||
+          steps.detect.outputs.project_type == 'react-bff-ecs' ||
+          steps.detect.outputs.project_type == 'java-springboot' ||
+          steps.detect.outputs.project_type == 'dotnet-api' ||
+          (steps.detect.outputs.repo_shape == 'fullstack' && steps.detect.outputs.has_backend == 'true')
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build bundled fullstack Docker artifacts
+        if: >-
+          contains(steps.detect.outputs.project_type, 'ecs') ||
+          steps.detect.outputs.project_type == 'react-bff-ecs' ||
+          steps.detect.outputs.project_type == 'java-springboot' ||
+          steps.detect.outputs.project_type == 'dotnet-api' ||
+          (steps.detect.outputs.repo_shape == 'fullstack' && steps.detect.outputs.has_backend == 'true')
+        run: |
+          chmod +x .github/scripts/build-docker-bundle-artifacts.sh
+          bash .github/scripts/build-docker-bundle-artifacts.sh
+
+      - name: Deploy ECS Application
+        if: >-
+          contains(steps.detect.outputs.project_type, 'ecs') ||
+          steps.detect.outputs.project_type == 'react-bff-ecs' ||
+          steps.detect.outputs.project_type == 'java-springboot' ||
+          steps.detect.outputs.project_type == 'dotnet-api' ||
+          (steps.detect.outputs.repo_shape == 'fullstack' && steps.detect.outputs.has_backend == 'true')
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPO: ${{ vars.ECR_REPO }}
+          ECS_CLUSTER: ${{ inputs.ecs_cluster_name || github.event.inputs.ecs_cluster_name || vars.ECS_CLUSTER }}
+          ECS_SERVICE: ${{ inputs.ecs_service_name || github.event.inputs.ecs_service_name || vars.ECS_SERVICE }}
+          ECR_REPOSITORY_URL: ${{ inputs.ecr_repository_url || github.event.inputs.ecr_repository_url }}
+          # ECS task definitions from ABCD Terraform use :latest; push that tag on every deploy.
+          IMAGE_TAG: latest
+        run: |
+          REGISTRY="${REGISTRY}"
+          ECR_REPO="${ECR_REPO}"
+          trim() { printf '%s' "${1:-}" | head -n1 | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
+          is_empty() {
+            local v
+            v="$(trim "${1:-}")"
+            [[ -z "${v}" || "${v}" == "null" ]]
+          }
+          ECR_REPOSITORY_URL="$(trim "${ECR_REPOSITORY_URL}")"
+          if ! is_empty "${ECR_REPOSITORY_URL}"; then
+            raw="${ECR_REPOSITORY_URL#*://}"
+            raw="${raw%/}"
+            case "${raw}" in
+              */*)
+                REGISTRY="${raw%%/*}"
+                ECR_REPO="${raw#*/}"
+                ;;
+              *)
+                if ! is_empty "${raw}"; then
+                  ECR_REPO="${raw}"
+                fi
+                ;;
+            esac
+            ECR_REPO="${ECR_REPO%%:*}"
+            ECR_REPO="${ECR_REPO%/}"
+          fi
+          ECR_REPO="$(trim "${ECR_REPO}")"
+          ECS_CLUSTER="$(trim "${ECS_CLUSTER}")"
+          ECS_SERVICE="$(trim "${ECS_SERVICE}")"
+          if is_empty "${ECR_REPO}"; then
+            echo "::error::ECR repository name is empty or null. Set ecr_repository_url workflow input or ECR_REPO repo variable." >&2
+            exit 1
+          fi
+          if is_empty "${ECS_CLUSTER}" || is_empty "${ECS_SERVICE}"; then
+            echo "::error::ECS cluster/service is empty or null. Set ecs_cluster_name/ecs_service_name inputs or ECS_CLUSTER/ECS_SERVICE repo variables." >&2
+            exit 1
+          fi
+          IMAGE="${REGISTRY}/${ECR_REPO}:${IMAGE_TAG}"
+          eval "$(bash .github/scripts/resolve-docker-build.sh --shell)"
+          # prepare-docker-build reads runtime manifests (Python/Node versions) from backend/ even when build context is repo root.
+          PREP_CTX="${DOCKER_BUILD_CONTEXT}"
+          if [ "${PREP_CTX}" = "." ] && [ -d backend ] && \
+             { [ -f backend/requirements.txt ] || [ -f backend/pyproject.toml ] || [ -f backend/go.mod ] || [ -f backend/package.json ]; }; then
+            PREP_CTX="backend"
+          fi
+          eval "$(bash .github/scripts/prepare-docker-build.sh --shell "${DOCKERFILE_PATH}" "${PREP_CTX}")"
+          echo "ECS image: ${PREPARED_DOCKERFILE} (context: ${DOCKER_BUILD_CONTEXT}, source: ${DOCKERFILE_PATH})"
+          docker build -f "${PREPARED_DOCKERFILE}" -t "$IMAGE" "${DOCKER_BUILD_CONTEXT}"
+          docker push "$IMAGE"
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --force-new-deployment
+
+      - name: Deploy Node Serverless
+        if: steps.detect.outputs.project_type == 'node-serverless'
+        run: |
+          npm install -g serverless && npm install
+          serverless deploy --stage ${{ github.ref_name }} --region ${{ vars.AWS_REGION }}
+
+      - name: Azure Login & Deploy
+        if: steps.detect.outputs.project_type == 'az-func-node'
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+      
+      - name: Deploy Azure Function
+        if: steps.detect.outputs.project_type == 'az-func-node'
+        run: |
+          npm install && npm install -g azure-functions-core-tools@4
+          func azure functionapp publish ${{ vars.AZURE_FUNCTIONAPP }}
+
+      - name: Generic Makefile Deploy
+        if: steps.detect.outputs.project_type == 'generic-makefile'
+        run: |
+          if make -n devDeployJenkins >/dev/null 2>&1; then make devDeployJenkins
+          elif make -n deploy >/dev/null 2>&1; then make deploy
+          else exit 1; fi
+
+      # ─────────────────────────────────────────────
+      # 4. Reporting & SharePoint Summary
+      # ─────────────────────────────────────────────
+      - name: Generate deployment report files
+        if: always()
+        id: deploy_report
+        env:
+          PUBLIC_URL: ${{ steps.site.outputs.url }}
+          FRONTEND_URL: ${{ steps.frontend_url.outputs.url }}
+        run: |
+          set -euo pipefail
+          
+          FINAL_STATUS=$([ "${{ job.status }}" = "success" ] && echo "Success" || echo "Failed")
+          PUBLIC_URL="${PUBLIC_URL:-}"
+          FRONTEND_URL="${FRONTEND_URL:-}"
+          
+          cat > deploy-report.md <<EOF
+          # Deployment Report
+          - **Run ID:** ${{ github.run_id }}
+          - **Repository:** ${{ github.repository }}
+          - **Branch:** ${{ github.ref_name }}
+          - **Project Type:** ${{ steps.detect.outputs.project_type }}
+          - **Repo shape:** ${{ steps.detect.outputs.repo_shape }}
+          - **Port / health (inputs):** ${{ inputs.port || '—' }} / ${{ inputs['health-check-path'] || '—' }}
+          - **Public URL:** ${PUBLIC_URL:-—}
+          - **Frontend URL (Terraform):** ${FRONTEND_URL:-—}
+          - **Status:** ${FINAL_STATUS}
+          - **Commit:** ${{ github.sha }}
+          EOF
+          
+          cat > deploy-report.json <<EOF
+          { 
+            "runId": "${{ github.run_id }}", 
+            "repository": "${{ github.repository }}",
+            "branch": "${{ github.ref_name }}",
+            "status": "${FINAL_STATUS}",
+            "projectType": "${{ steps.detect.outputs.project_type }}",
+            "repoShape": "${{ steps.detect.outputs.repo_shape }}",
+            "appId": "${{ inputs.APP_LOOKUP_ID || github.event.inputs.APP_LOOKUP_ID || vars.APP_LOOKUP_ID }}"
+          }
+          EOF
+          jq \
+            --arg url "${PUBLIC_URL}" \
+            --arg fe "${FRONTEND_URL}" \
+            '. + {
+              publicUrl: (if ($url | length) == 0 then null else $url end),
+              frontendUrl: (if ($fe | length) == 0 then null else $fe end)
+            }' deploy-report.json > deploy-report.json.tmp && mv deploy-report.json.tmp deploy-report.json
+          
+          echo "sp_status=${FINAL_STATUS}" >> "$GITHUB_OUTPUT"
+          echo "generated=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload logs to SharePoint
+        if: always() && steps.deploy_report.outputs.generated == 'true'
+        env:
+          AZURE_TENANT_ID:     ${{ secrets.AZURE_TENANT_ID_DEV }}
+          AZURE_CLIENT_ID:     ${{ secrets.AZURE_CLIENT_ID_DEV }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET_DEV }}
+          SHAREPOINT_SITE_ID:  ${{ vars.SHAREPOINT_SITE_ID_DEV }}
+          SHAREPOINT_LIST_ID:  ${{ vars.SHAREPOINT_LIST_ID_DEV }}
+          REPORT_FOLDER:       "DeploymentLogs/${{ github.event.repository.name }}"
+          SP_APP_ID:           ${{ inputs.APP_LOOKUP_ID || github.event.inputs.APP_LOOKUP_ID || vars.APP_LOOKUP_ID }}
+          SP_STATUS:           ${{ steps.deploy_report.outputs.sp_status }}
+          SP_DEPLOYMENT_ID:    ${{ github.run_id }}
+        run: |
+          chmod +x .github/scripts/sharepoint-upload.sh
+          [ -f deploy-report.json ] && .github/scripts/sharepoint-upload.sh deploy-report.json "deploy-${{ github.run_number }}.json"
+          [ -f deploy-report.md ]   && .github/scripts/sharepoint-upload.sh deploy-report.md   "deploy-${{ github.run_number }}.md"
+
+      - name: Sync URL helper scripts (workflow ref, not base-branch)
+        if: always()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          # Deploy checks out base-branch for app code; URL scripts must match the workflow
+          # commit so alb_dns_name (*.elb.amazonaws.com) wins over Terraform upstream_url
+          # (branded *.ibabcdhub.com).
+          git fetch --no-tags --depth=1 origin "${{ github.sha }}"
+          git checkout "${{ github.sha }}" -- \
+            .github/scripts/resolve-sharepoint-urls.sh \
+            .github/scripts/resolve-infra-upstream-url.sh
+
+      - name: Resolve SharePoint URLs (CloudFront vs custom domain)
+        id: sp_urls
+        if: always()
+        continue-on-error: true
+        shell: bash
+        env:
+          FRONTEND_CLOUDFRONT_URL: ${{ inputs.frontend_cloudfront_url }}
+          FRONTEND_CLOUDFRONT_DOMAIN: ${{ inputs.frontend_cloudfront_domain_name }}
+          FRONTEND_CUSTOM_DOMAIN: ${{ inputs.frontend_custom_domain_name }}
+          FRONTEND_SITE_URL: ${{ inputs.frontend_site_url }}
+          CLOUDFRONT_DISTRIBUTION_ID: ${{ steps.storage.outputs.cloudfront_distribution_id }}
+          BACKEND_API_PUBLIC_URL: ${{ inputs.backend_api_public_url }}
+          BACKEND_ALB_DNS_NAME: ${{ inputs.backend_alb_dns_name }}
+          BACKEND_ROUTE53_ALB_ALIAS_FQDN: ${{ inputs.backend_route53_alb_alias_fqdn }}
+          BACKEND_API_SUBDOMAIN: ${{ inputs.backend_api_subdomain }}
+          BACKEND_ECS_CLUSTER_NAME: ${{ inputs.ecs_cluster_name }}
+          BACKEND_ECS_SERVICE_NAME: ${{ inputs.ecs_service_name }}
+          AWS_REGION: ${{ vars.AWS_REGION || 'us-west-1' }}
+          PUBLIC_URL_FALLBACK: ${{ steps.site.outputs.url }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/resolve-sharepoint-urls.sh
+          .github/scripts/resolve-sharepoint-urls.sh
+
+      - name: Update SharePoint Status
+        if: always()
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID_DEV }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID_DEV }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET_DEV  }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID_DEV }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID_DEV }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs['deployment-id'] || github.event.inputs['deployment-id'] || vars.DEFAULT_DEPLOYMENT_ID }}
+          SP_UPSTREAM_URL:                 ${{ steps.sp_urls.outputs.upstream_url }}
+          SP_LIVE_URL:                     ${{ steps.sp_urls.outputs.live_url }}
+          SP_DEPLOYMENT_ENVIRONMENT:       ${{ inputs.environment || 'dev' }}
+          SP_FRONTEND_URL_FIELD:           ${{ vars.SHAREPOINT_FRONTEND_URL_FIELD || '' }}
+          SP_FIELD_DEV_UPSTREAM_URL:       ${{ vars.SP_FIELD_DEV_UPSTREAM_URL || 'UpstreamUrlDev' }}
+          SP_FIELD_PROD_UPSTREAM_URL:      ${{ vars.SP_FIELD_PROD_UPSTREAM_URL || 'UpstreamUrlProd' }}
+          SP_FIELD_DEV_LIVE_URL:           ${{ vars.SP_FIELD_DEV_LIVE_URL || 'DevLiveURL' }}
+          SP_FIELD_PROD_LIVE_URL:          ${{ vars.SP_FIELD_PROD_LIVE_URL || 'ProdLiveURL' }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-update-deployment.sh
+          ARGS=(
+            "Status=${{ steps.deploy_report.outputs.sp_status }}"
+            "LastRun=$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          )
+          UPSTREAM_URL="${SP_UPSTREAM_URL:-}"
+          LIVE_URL="${SP_LIVE_URL:-}"
+          ENV_LC="$(printf '%s' "${SP_DEPLOYMENT_ENVIRONMENT}" | tr '[:upper:]' '[:lower:]')"
+          if printf '%s' "${ENV_LC}" | grep -qE 'prod|production'; then
+            UPSTREAM_FIELD="${SP_FIELD_PROD_UPSTREAM_URL:-UpstreamUrlProd}"
+            LIVE_FIELD="${SP_FIELD_PROD_LIVE_URL:-ProdLiveURL}"
+          else
+            UPSTREAM_FIELD="${SP_FIELD_DEV_UPSTREAM_URL:-UpstreamUrlDev}"
+            LIVE_FIELD="${SP_FIELD_DEV_LIVE_URL:-DevLiveURL}"
+          fi
+          FIELD="${SP_FRONTEND_URL_FIELD:-}"
+          if [ -n "${LIVE_URL}" ] && [ -n "${FIELD}" ] && [ "${FIELD}" != "${LIVE_FIELD}" ] && [ "${FIELD}" != "${UPSTREAM_FIELD}" ]; then
+            ARGS+=("${FIELD}=${LIVE_URL}")
+            echo "SharePoint: setting ${FIELD}=${LIVE_URL}"
+          fi
+          .github/scripts/sharepoint-update-deployment.sh "${ARGS[@]}"
+          if [ -n "${LIVE_URL}" ] && [ -n "${LIVE_FIELD}" ]; then
+            echo "SharePoint: ${LIVE_FIELD} (custom domain)=${LIVE_URL}"
+            .github/scripts/sharepoint-update-deployment.sh "${LIVE_FIELD}=${LIVE_URL}" || \
+              echo "::warning::SharePoint: failed to set ${LIVE_FIELD}."
+          fi
+          if [ -n "${UPSTREAM_URL}" ] && [ -n "${UPSTREAM_FIELD}" ] && [ "${UPSTREAM_FIELD}" != "${LIVE_FIELD}" ]; then
+            echo "SharePoint: ${UPSTREAM_FIELD} (CloudFront)=${UPSTREAM_URL}"
+            .github/scripts/sharepoint-update-deployment.sh "${UPSTREAM_FIELD}=${UPSTREAM_URL}" || \
+              echo "::warning::SharePoint: failed to set ${UPSTREAM_FIELD}."
+          fi
+
+      - name: Final Step Summary
+        if: always()
+        env:
+          PUBLIC_URL: ${{ steps.site.outputs.url }}
+          FRONTEND_URL: ${{ steps.frontend_url.outputs.url }}
+        run: |
+          set -euo pipefail
+          if [ -n "${FRONTEND_URL:-}" ]; then
+            {
+              echo "## Frontend URL (Terraform)"
+              echo ""
+              echo "**${FRONTEND_URL}**"
+              echo ""
+              echo "---"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [ -n "${PUBLIC_URL:-}" ]; then
+            {
+              echo "## Public app URL"
+              echo ""
+              echo "**${PUBLIC_URL}**"
+              echo ""
+              echo "---"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          {
+            echo "## Deployment Summary"
+            echo ""
+            echo "| Property | Value |"
+            echo "|---|---|"
+            echo "| Status | ${{ steps.deploy_report.outputs.sp_status == 'Success' && '✅ Success' || '❌ Failed' }} |"
+            echo "| Frontend URL (Terraform) | ${FRONTEND_URL:-—} |"
+            echo "| Public URL | ${PUBLIC_URL:-—} |"
+            echo "| Project Type | ${{ steps.detect.outputs.project_type }} |"
+            echo "| Repo shape | ${{ steps.detect.outputs.repo_shape }} |"
+            echo "| Branch | ${{ github.ref_name }} |"
+            echo "| Commit | ${{ github.sha }} |"
+          } >> "$GITHUB_STEP_SUMMARY"

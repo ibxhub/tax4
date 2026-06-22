@@ -1,0 +1,379 @@
+name: "2 · Apply Copilot Fixes to Destination Branches"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Fires the moment Copilot pushes to any temp-scan-* branch.
+# Cherry-picks only the new Copilot commits directly onto each destination
+# branch you specified, saves a workflow log, and uploads it to SharePoint.
+#
+# No polling. No waiting for merge. Fires instantly on push.
+# ──────────────────────────────────────────────────────────────────────────────
+
+on:
+  push:
+    branches:
+      - "temp-scan-*"
+
+permissions:
+  contents: write  # create new fix branches
+  issues: write    # comment + close the issue
+
+jobs:
+  apply-fixes:
+    name: "Apply Fixes"
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── Initialise the workflow log file ───────────────────────────────────
+      - name: Initialise workflow log
+        run: |
+          LOG_FILE="${GITHUB_WORKSPACE}/workflow-run.log"
+          echo "LOG_FILE=${LOG_FILE}" >> "$GITHUB_ENV"
+
+          {
+            echo "========================================================"
+            echo "  SonarQube Fix Propagation — Workflow Log"
+            echo "========================================================"
+            echo "Run ID      : ${{ github.run_id }}"
+            echo "Run Number  : ${{ github.run_number }}"
+            echo "Triggered by: push to ${{ github.ref_name }}"
+            echo "Timestamp   : $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+            echo "========================================================"
+            echo ""
+          } > "${LOG_FILE}"
+
+      # ── Find the issue that owns this temp branch ──────────────────────────
+      - name: Resolve issue metadata from branch name
+        id: meta
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const tempBranch = context.ref.replace('refs/heads/', '');
+            const pushedSha  = context.sha;
+
+            console.log(`Triggered by push to: ${tempBranch} @ ${pushedSha}`);
+
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner:    context.repo.owner,
+              repo:     context.repo.repo,
+              labels:   'sonarqube',
+              state:    'open',
+              per_page: 20,
+            });
+
+            const issue = issues.find(i =>
+              i.body && i.body.includes(`<!-- sonar:temp-branch=${tempBranch} -->`)
+            );
+
+            if (!issue) {
+              core.setFailed(`No open sonarqube issue found for branch ${tempBranch}`);
+              return;
+            }
+
+            const body = issue.body;
+            const initialShaMatch  = body.match(/<!-- sonar:initial-sha=([a-f0-9]+) -->/);
+            const destMatch        = body.match(/<!-- sonar:destinations=([^\s>]+) -->/);
+            const reportFolderMatch = body.match(/<!-- sonar:report-folder=([^\s>]+) -->/);
+
+            if (!initialShaMatch || !destMatch) {
+              core.setFailed('Issue is missing sonar:initial-sha or sonar:destinations markers.');
+              return;
+            }
+
+            const initialSha   = initialShaMatch[1];
+            const destinations = destMatch[1];
+            const reportFolder = reportFolderMatch ? reportFolderMatch[1] : '${{ vars.SHAREPOINT_FOLDER }}';
+
+            // Guard: skip if this is the branch-creation push (no Copilot commits yet)
+            if (pushedSha === initialSha) {
+              console.log('Push SHA equals initial SHA — temp branch just created, skipping.');
+              core.setOutput('skip', 'true');
+              return;
+            }
+
+            console.log(`Issue #${issue.number} | Initial: ${initialSha} | Pushed: ${pushedSha}`);
+            console.log(`Destinations : ${destinations}`);
+
+            core.setOutput('skip',          'false');
+            core.setOutput('issue_number',  String(issue.number));
+            core.setOutput('temp_branch',   tempBranch);
+            core.setOutput('initial_sha',   initialSha);
+            core.setOutput('pushed_sha',    pushedSha);
+            core.setOutput('destinations',  destinations);
+            core.setOutput('report_folder', reportFolder);
+
+      # ── Append meta to log ─────────────────────────────────────────────────
+      - name: Log resolved metadata
+        if: steps.meta.outputs.skip != 'true'
+        run: |
+          {
+            echo "[INFO] Linked Issue   : #${{ steps.meta.outputs.issue_number }}"
+            echo "[INFO] Temp Branch    : ${{ steps.meta.outputs.temp_branch }}"
+            echo "[INFO] Initial SHA    : ${{ steps.meta.outputs.initial_sha }}"
+            echo "[INFO] Pushed SHA     : ${{ steps.meta.outputs.pushed_sha }}"
+            echo "[INFO] Destinations   : ${{ steps.meta.outputs.destinations }}"
+            echo "[INFO] SharePoint dir : ${{ steps.meta.outputs.report_folder }}"
+            echo ""
+          } >> "${LOG_FILE}"
+
+      # ── Checkout full history ──────────────────────────────────────────────
+      - name: Checkout repository
+        if: steps.meta.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        if: steps.meta.outputs.skip != 'true'
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      # ── Cherry-pick Copilot commits directly onto each destination branch ────
+      - name: Apply Copilot commits to destination branches
+        id: apply
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          DESTINATIONS: ${{ steps.meta.outputs.destinations }}
+          INITIAL_SHA:  ${{ steps.meta.outputs.initial_sha }}
+          PUSHED_SHA:   ${{ steps.meta.outputs.pushed_sha }}
+          TEMP_BRANCH:  ${{ steps.meta.outputs.temp_branch }}
+          ISSUE_NUMBER: ${{ steps.meta.outputs.issue_number }}
+        run: |
+          set -euo pipefail
+
+          IFS=',' read -ra DEST_BRANCHES <<< "$DESTINATIONS"
+
+          git fetch origin
+
+          # Copilot's commits only (oldest first, excludes initial_sha)
+          COMMITS=$(git log --reverse --pretty=format:"%H" "${INITIAL_SHA}..${PUSHED_SHA}")
+
+          if [ -z "$COMMITS" ]; then
+            echo "[WARN] No new commits between ${INITIAL_SHA} and ${PUSHED_SHA}. Nothing to apply." | tee -a "${LOG_FILE}"
+            echo "results=| ⚠️ | all destinations | no new commits to apply |" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          COMMIT_COUNT=$(echo "$COMMITS" | wc -l | tr -d ' ')
+          echo "[INFO] Commits to apply: ${COMMIT_COUNT}" | tee -a "${LOG_FILE}"
+          echo "" >> "${LOG_FILE}"
+
+          RESULTS=""
+
+          for RAW_DEST in "${DEST_BRANCHES[@]}"; do
+            DEST=$(echo "$RAW_DEST" | xargs)
+            [ -z "$DEST" ] && continue
+
+            {
+              echo "────────────────────────────────────────────────────────"
+              echo "[INFO] Destination branch: ${DEST}"
+            } | tee -a "${LOG_FILE}"
+
+            # Work on a throwaway local branch to keep checkout state clean
+            LOCAL="apply-${DEST//\//-}-$$"
+            git checkout -b "${LOCAL}" "origin/${DEST}"
+
+            CONFLICT=false
+            for SHA in $COMMITS; do
+              echo "[INFO]   cherry-pick ${SHA}…" | tee -a "${LOG_FILE}"
+              if ! git cherry-pick "${SHA}" --allow-empty --keep-redundant-commits 2>&1 | tee -a "${LOG_FILE}"; then
+                echo "[WARN]   Conflict on ${SHA} — auto-staging and continuing" | tee -a "${LOG_FILE}"
+                git add -A
+                git cherry-pick --continue --no-edit 2>&1 | tee -a "${LOG_FILE}" || {
+                  git cherry-pick --abort 2>/dev/null || true
+                }
+                CONFLICT=true
+              fi
+            done
+
+            NOTES="clean"
+            STATUS="✅"
+            [ "$CONFLICT" = "true" ] && NOTES="conflicts auto-resolved — review carefully"
+
+            # Push directly to the destination branch
+            if git push origin "HEAD:refs/heads/${DEST}" 2>&1 | tee -a "${LOG_FILE}"; then
+              echo "[INFO] Pushed fixes to: ${DEST}" | tee -a "${LOG_FILE}"
+            else
+              STATUS="❌"
+              NOTES="push failed — branch may have diverged, see log"
+              echo "[ERROR] Push failed for ${DEST}" | tee -a "${LOG_FILE}"
+            fi
+
+            RESULTS="${RESULTS}\n| ${STATUS} | \`${DEST}\` | ${NOTES} |"
+            echo "" >> "${LOG_FILE}"
+
+            git checkout -
+            git branch -D "${LOCAL}" 2>/dev/null || true
+          done
+
+          {
+            echo "results<<RESULTS_EOF"
+            printf "%b\n" "$RESULTS"
+            echo "RESULTS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "════════════════════════════════════════════════════════"
+            echo "[INFO] Apply step completed at $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+            echo "════════════════════════════════════════════════════════"
+          } >> "${LOG_FILE}"
+
+      # ── Collect GitHub Actions logs for this run ───────────────────────────
+      - name: Collect GitHub Actions run logs
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo ""
+            echo "========================================================"
+            echo "  GitHub Actions Run Logs"
+            echo "========================================================"
+          } >> "${LOG_FILE}"
+
+          # Fetch all jobs in this run and append their step-level logs
+          JOBS=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs" \
+            --jq '.jobs[] | {id: .id, name: .name}' 2>/dev/null || echo "")
+
+          if [ -n "$JOBS" ]; then
+            while IFS= read -r JOB; do
+              JOB_ID=$(echo "$JOB" | jq -r '.id')
+              JOB_NAME=$(echo "$JOB" | jq -r '.name')
+              echo "" >> "${LOG_FILE}"
+              echo "── Job: ${JOB_NAME} (ID: ${JOB_ID}) ──" >> "${LOG_FILE}"
+              gh api "repos/${{ github.repository }}/actions/jobs/${JOB_ID}/logs" \
+                >> "${LOG_FILE}" 2>/dev/null || \
+                echo "(logs not yet available for job ${JOB_ID})" >> "${LOG_FILE}"
+            done <<< "$(echo "$JOBS" | jq -c '.')"
+          else
+            echo "(could not retrieve job list)" >> "${LOG_FILE}"
+          fi
+
+          echo "" >> "${LOG_FILE}"
+          echo "Log size: $(wc -c < "${LOG_FILE}") bytes"
+
+      # ── Upload workflow log to SharePoint ─────────────────────────────────
+      - name: Upload workflow log to SharePoint
+        if: always() && steps.meta.outputs.skip != 'true'
+        env:
+          AZURE_TENANT_ID:      ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID:      ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET:  ${{ secrets.AZURE_CLIENT_SECRET }}
+          SHAREPOINT_SITE_ID:   ${{ vars.SHAREPOINT_SITE_ID }}
+          SHAREPOINT_DRIVE_ID:  ${{ vars.SHAREPOINT_DRIVE_ID }}
+          REPORT_FOLDER:        ${{ steps.meta.outputs.report_folder }}
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "${LOG_FILE}" ]; then
+            echo "Log file not found, skipping upload."
+            exit 0
+          fi
+
+          # Get access token
+          TOKEN=$(curl -sf -X POST \
+            "https://login.microsoftonline.com/${AZURE_TENANT_ID}/oauth2/v2.0/token" \
+            -d "grant_type=client_credentials" \
+            -d "client_id=${AZURE_CLIENT_ID}" \
+            -d "client_secret=${AZURE_CLIENT_SECRET}" \
+            -d "scope=https%3A%2F%2Fgraph.microsoft.com%2F.default" \
+            | jq -r '.access_token')
+
+          LOG_REMOTE_NAME="workflow-run-${{ github.run_number }}.log"
+          UPLOAD_URL="https://graph.microsoft.com/v1.0/sites/${SHAREPOINT_SITE_ID}/drives/${SHAREPOINT_DRIVE_ID}/root:/${REPORT_FOLDER}/${LOG_REMOTE_NAME}:/content"
+
+          HTTP_STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+            -X PUT \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -H "Content-Type: text/plain" \
+            --data-binary "@${LOG_FILE}" \
+            "${UPLOAD_URL}" 2>&1)
+
+          if [[ "$HTTP_STATUS" =~ ^2 ]]; then
+            echo "✅ Uploaded ${LOG_REMOTE_NAME} → SharePoint/${REPORT_FOLDER}/"
+          else
+            echo "❌ Upload failed (HTTP ${HTTP_STATUS})"
+          fi
+
+      # ── Comment on issue and close it ─────────────────────────────────────
+      - name: Comment results and close issue
+        if: steps.meta.outputs.skip != 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const issueNumber  = parseInt('${{ steps.meta.outputs.issue_number }}', 10);
+            const tempBranch   = '${{ steps.meta.outputs.temp_branch }}';
+            const pushedSha    = '${{ steps.meta.outputs.pushed_sha }}';
+            const results      = `${{ steps.apply.outputs.results }}`.trim();
+            const reportFolder = '${{ steps.meta.outputs.report_folder }}';
+            const destinations = '${{ steps.meta.outputs.destinations }}'
+              .split(',').map(b => b.trim()).filter(Boolean);
+
+            await github.rest.issues.createComment({
+              owner:        context.repo.owner,
+              repo:         context.repo.repo,
+              issue_number: issueNumber,
+              body: [
+                `## ✅ Fixes Committed to Destination Branches`,
+                ``,
+                `Copilot's commits from \`${tempBranch}\` (SHA \`${pushedSha.slice(0,7)}\`) have been pushed directly to:`,
+                ``,
+                `| Status | Branch | Notes |`,
+                `|--------|--------|-------|`,
+                results || destinations.map(d => `| ⚠️ | \`${d}\` | no result |`).join('\n'),
+                ``,
+                `📁 **SharePoint:** \`${reportFolder}/\``,
+                `- \`sonar-report.json\` — raw SonarQube data`,
+                `- \`sonar-report.md\` — formatted report`,
+                `- \`workflow-run-${{ github.run_number }}.log\` — workflow execution log`,
+                ``,
+                `_Temp branch \`${tempBranch}\` has been deleted._`,
+              ].join('\n'),
+            });
+
+            await github.rest.issues.update({
+              owner:        context.repo.owner,
+              repo:         context.repo.repo,
+              issue_number: issueNumber,
+              state:        'closed',
+              state_reason: 'completed',
+            });
+
+      # ── Delete the temp branch ─────────────────────────────────────────────
+      - name: Delete temp scan branch
+        if: steps.meta.outputs.skip != 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const tempBranch = '${{ steps.meta.outputs.temp_branch }}';
+            try {
+              await github.rest.git.deleteRef({
+                owner: context.repo.owner,
+                repo:  context.repo.repo,
+                ref:   `heads/${tempBranch}`,
+              });
+              console.log(`✅ Deleted: ${tempBranch}`);
+            } catch (e) {
+              console.log(`Could not delete ${tempBranch}: ${e.message}`);
+            }
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Apply Fixes Summary"
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Temp Branch  | \`${{ steps.meta.outputs.temp_branch }}\` |"
+            echo "| Pushed SHA   | \`${{ steps.meta.outputs.pushed_sha }}\` |"
+            echo "| SharePoint   | \`${{ steps.meta.outputs.report_folder }}/\` |"
+            echo ""
+            echo "### Results"
+            echo "| Status | Branch | Notes |"
+            echo "|--------|--------|-------|"
+            printf "%b\n" "${{ steps.apply.outputs.results || '_skipped or no results_' }}"
+          } >> "$GITHUB_STEP_SUMMARY"

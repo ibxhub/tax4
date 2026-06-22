@@ -1,0 +1,418 @@
+# Claude AWS Deployment Strategy — standalone test replica (always runs Claude).
+# Production path: aws-deployment-startergy.yml (Copilot-first, Claude fallback on failure).
+#
+# Port, health, and DB_PATH are auto-detected from repo source (backend/, Dockerfile, server.js, etc.).
+# Claude adds deployment files only: Dockerfile (ECS) and/or Makefile (S3) — never application source.
+#
+# static-html-s3 / uploaded-html-site (frontend-only): S3 deploy via Makefile (no Docker/nginx).
+# Fullstack combos (HTML/React + Go/Python/Node): deploy as backend (ECS); UI ships in the container.
+# Split frontend/ + backend/: docker build -f backend/Dockerfile . (repo-root context); COPY backend/… and frontend/ — never COPY ../frontend/dist.
+# uploaded-html-site: normalize-uploaded-html-index.sh runs after Claude commit when needed.
+
+name: Claude AWS Deployment Strategy
+
+on:
+  workflow_call:
+    inputs:
+      skip-claude-deploy:
+        description: "Skip Claude deploy config generation"
+        required: false
+        type: boolean
+        default: false
+
+      port:
+        description: "Fallback port when repo has no signal (EXPOSE, PORT=, Go/Java/Python). Ignored when repo detects a port unless use-workflow-inputs is true."
+        required: false
+        type: string
+        default: "8074"
+
+      health-check-path:
+        description: "Fallback health path when repo auto-detect finds nothing. Ignored when repo detects a route unless use-workflow-inputs is true."
+        required: false
+        type: string
+        default: "/ping"
+
+      db-path:
+        description: "Fallback DB_PATH when repo auto-detect finds nothing"
+        required: false
+        type: string
+        default: ""
+
+      use-workflow-inputs:
+        description: "When true, workflow inputs override repo auto-detect"
+        required: false
+        type: boolean
+        default: false
+
+      base-branch:
+        description: "Branch to analyze and commit deploy config on (defaults to caller ref)"
+        required: false
+        type: string
+        default: ""
+
+    outputs:
+      project_type:
+        value: ${{ jobs.analyze.outputs.project_type }}
+
+      has_frontend:
+        value: ${{ jobs.analyze.outputs.has_frontend }}
+
+      has_backend:
+        value: ${{ jobs.analyze.outputs.has_backend }}
+
+      repo_shape:
+        value: ${{ jobs.analyze.outputs.repo_shape }}
+
+      backend_required:
+        value: ${{ jobs.analyze.outputs.backend_required }}
+
+      backend_confidence:
+        value: ${{ jobs.analyze.outputs.backend_confidence }}
+
+      backend_reason:
+        value: ${{ jobs.analyze.outputs.backend_reason }}
+
+      deployment_mode:
+        value: ${{ jobs.analyze.outputs.deployment_mode }}
+
+      port:
+        value: ${{ jobs.analyze.outputs.port }}
+
+      health_check_path:
+        value: ${{ jobs.analyze.outputs.health_check_path }}
+
+      port_source:
+        value: ${{ jobs.analyze.outputs.port_source }}
+
+      health_source:
+        value: ${{ jobs.analyze.outputs.health_source }}
+
+      db_path:
+        value: ${{ jobs.analyze.outputs.db_path }}
+
+      secrets_manager_required:
+        value: ${{ jobs.analyze.outputs.secrets_manager_required }}
+
+      secrets_manager_source:
+        value: ${{ jobs.analyze.outputs.secrets_manager_source }}
+
+      secrets_manager_reason:
+        value: ${{ jobs.analyze.outputs.secrets_manager_reason }}
+
+      container_secret_keys:
+        value: ${{ jobs.analyze.outputs.container_secret_keys }}
+
+  workflow_dispatch:
+    inputs:
+      skip-claude-deploy:
+        description: "Skip Claude deploy config generation"
+        required: false
+        type: boolean
+        default: false
+
+      port:
+        description: "Application Port"
+        required: true
+        type: string
+        default: "8074"
+
+      health-check-path:
+        description: "Fallback health path"
+        required: true
+        type: string
+        default: "/ping"
+
+      db-path:
+        description: "Fallback DB_PATH"
+        required: false
+        type: string
+        default: ""
+
+      use-workflow-inputs:
+        description: "When true, port/health/db-path inputs override repo auto-detect"
+        required: false
+        type: boolean
+        default: false
+
+      base-branch:
+        description: "Branch to analyze and commit deploy config on (defaults to workflow ref)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: claude-aws-strategy-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  analyze:
+    name: Analyze Repository
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      actions: write
+
+    outputs:
+      project_type: ${{ steps.detect.outputs.project_type }}
+      has_frontend: ${{ steps.detect.outputs.has_frontend }}
+      has_backend: ${{ steps.detect.outputs.has_backend }}
+      repo_shape: ${{ steps.detect.outputs.repo_shape }}
+      backend_required: ${{ steps.detect.outputs.backend_required }}
+      backend_confidence: ${{ steps.detect.outputs.backend_confidence }}
+      backend_reason: ${{ steps.detect.outputs.backend_reason }}
+      deployment_mode: ${{ steps.detect.outputs.deployment_mode }}
+      fullstack_layout: ${{ steps.detect.outputs.fullstack_layout }}
+      port: ${{ steps.detect.outputs.port }}
+      health_check_path: ${{ steps.detect.outputs.health_check_path }}
+      port_source: ${{ steps.detect.outputs.port_source }}
+      health_source: ${{ steps.detect.outputs.health_source }}
+      db_path: ${{ steps.detect.outputs.db_path }}
+      backend_root: ${{ steps.detect.outputs.backend_root }}
+      frontend_root: ${{ steps.detect.outputs.frontend_root }}
+      frontend_project_type: ${{ steps.detect.outputs.frontend_project_type }}
+      backend_project_type: ${{ steps.detect.outputs.backend_project_type }}
+      dockerfile_path: ${{ steps.detect.outputs.dockerfile_path }}
+      docker_build_context: ${{ steps.detect.outputs.docker_build_context }}
+      go_version: ${{ steps.detect.outputs.go_version }}
+      go_toolchain: ${{ steps.detect.outputs.go_toolchain }}
+      node_version: ${{ steps.detect.outputs.node_version }}
+      python_version: ${{ steps.detect.outputs.python_version }}
+      java_version: ${{ steps.detect.outputs.java_version }}
+      secrets_manager_required: ${{ steps.detect.outputs.secrets_manager_required }}
+      secrets_manager_source: ${{ steps.detect.outputs.secrets_manager_source }}
+      secrets_manager_reason: ${{ steps.detect.outputs.secrets_manager_reason }}
+      container_secret_keys: ${{ steps.detect.outputs.container_secret_keys }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base-branch || github.ref_name }}
+          fetch-depth: 0
+
+      - name: Detect Stack
+        id: detect
+        shell: bash
+        env:
+          INPUT_PORT: ${{ inputs.port }}
+          INPUT_HEALTH: ${{ inputs['health-check-path'] }}
+          INPUT_DB_PATH: ${{ inputs['db-path'] || '' }}
+          INPUT_OVERRIDE: ${{ inputs['use-workflow-inputs'] || 'false' }}
+          ANALYZE_HANDOFF: ${{ github.workspace }}/analyze-handoff.json
+        run: bash .github/scripts/detect-stack.sh
+
+      - name: Analyze summary
+        shell: bash
+        run: |
+          {
+            echo "## Analyze result"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Project type | \`${{ steps.detect.outputs.project_type }}\` |"
+            echo "| Frontend type | \`${{ steps.detect.outputs.frontend_project_type }}\` |"
+            echo "| Backend type | \`${{ steps.detect.outputs.backend_project_type }}\` |"
+            echo "| Frontend root | \`${{ steps.detect.outputs.frontend_root }}\` |"
+            echo "| Backend root | \`${{ steps.detect.outputs.backend_root }}\` |"
+            echo "| Fullstack layout | \`${{ steps.detect.outputs.fullstack_layout }}\` |"
+            echo "| Backend root | \`${{ steps.detect.outputs.backend_root }}\` |"
+            echo "| Docker build | \`${{ steps.detect.outputs.dockerfile_path }}\` (context: \`${{ steps.detect.outputs.docker_build_context }}\`) |"
+            echo "| Repo shape | \`${{ steps.detect.outputs.repo_shape }}\` |"
+            echo "| Deployment mode | \`${{ steps.detect.outputs.deployment_mode }}\` |"
+            echo "| Port / health (primary) | \`${{ steps.detect.outputs.port }}\` / \`${{ steps.detect.outputs.health_check_path }}\` |"
+            echo "| Port / health source | \`${{ steps.detect.outputs.port_source }}\` / \`${{ steps.detect.outputs.health_source }}\` |"
+            echo "| Workflow input (fallback only) | port=\`${{ inputs.port }}\` health=\`${{ inputs['health-check-path'] }}\` |"
+            echo "| DB path | \`${{ steps.detect.outputs.db_path }}\` (\`${{ steps.detect.outputs.db_path_source }}\`) |"
+            echo "| Detection | Repo wins over workflow inputs unless \`use-workflow-inputs=true\` |"
+            echo "| Frontend port / health | \`${{ steps.detect.outputs.frontend_port }}\` / \`${{ steps.detect.outputs.frontend_health_path }}\` |"
+            echo "| Backend port / health | \`${{ steps.detect.outputs.backend_port }}\` / \`${{ steps.detect.outputs.backend_health_path }}\` |"
+            echo "| Go (go.mod) | \`${{ steps.detect.outputs.go_version || '—' }}\` / \`${{ steps.detect.outputs.go_toolchain || '—' }}\` |"
+            echo "| Node (.nvmrc/engines) | \`${{ steps.detect.outputs.node_version || '—' }}\` |"
+            echo "| Python (pyproject/.python-version) | \`${{ steps.detect.outputs.python_version || '—' }}\` |"
+            echo "| Java (pom/Gradle) | \`${{ steps.detect.outputs.java_version || '—' }}\` |"
+            echo "| Backend code in repo | ${{ steps.detect.outputs.has_backend }} |"
+            echo "| Backend dependency (signals) | ${{ steps.detect.outputs.backend_required }} |"
+            echo "| Backend confidence | ${{ steps.detect.outputs.backend_confidence }} |"
+            echo "| Backend reason | ${{ steps.detect.outputs.backend_reason }} |"
+            echo "| Secrets Manager | ${{ steps.detect.outputs.secrets_manager_required }} (\`${{ steps.detect.outputs.secrets_manager_source }}\`: \`${{ steps.detect.outputs.secrets_manager_reason }}\`) |"
+            echo "| ECS secret keys (from repo) | \`${{ steps.detect.outputs.container_secret_keys || '—' }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preview Docker runtime (from repo manifests)
+        if: >-
+          contains(steps.detect.outputs.project_type, 'ecs') ||
+          contains(steps.detect.outputs.project_type, 'go') ||
+          contains(steps.detect.outputs.project_type, 'node') ||
+          contains(steps.detect.outputs.project_type, 'python') ||
+          steps.detect.outputs.project_type == 'java-springboot' ||
+          steps.detect.outputs.project_type == 'dotnet-api'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DF="${{ steps.detect.outputs.dockerfile_path }}"
+          CTX="${{ steps.detect.outputs.docker_build_context }}"
+          PT="${{ steps.detect.outputs.project_type }}"
+          [ -z "${DF}" ] || [ ! -f "${DF}" ] && DF="Dockerfile"
+          [ -z "${CTX}" ] && CTX="."
+          {
+            echo ""
+            echo "### Docker runtime (repo → effective ECS image)"
+            echo ""
+            echo "| Runtime | Detected from repo |"
+            echo "|---------|-------------------|"
+            echo "| Go | \`${{ steps.detect.outputs.go_version || '—' }}\` (\`${{ steps.detect.outputs.go_toolchain || '—' }}\`) |"
+            echo "| Node | \`${{ steps.detect.outputs.node_version || '—' }}\` |"
+            echo "| Python | \`${{ steps.detect.outputs.python_version || '—' }}\` |"
+            echo "| Java | \`${{ steps.detect.outputs.java_version || '—' }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ ! -f "${DF}" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "No \`${DF}\` yet — Claude should add a Dockerfile; **do not pin** stale \`golang:1.23\` / \`node:18\` tags. Use repo-driven versions (see prepare-docker-build.sh)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          PREP="$(bash .github/scripts/prepare-docker-build.sh "${DF}" "${CTX}" 2>/dev/null | tail -1)"
+          {
+            echo ""
+            echo "Effective \`FROM\` lines after \`prepare-docker-build.sh\` (what deploy uses):"
+            echo ""
+            echo '```dockerfile'
+            grep -E '^(FROM[[:space:]]+(golang|node|python|eclipse-temurin|openjdk|amazoncorretto)|ENV GOTOOLCHAIN)' "${PREP}" || head -8 "${PREP}"
+            echo '```'
+            echo ""
+            echo "Pinned tags in committed \`${DF}\` are replaced at build time from **go.mod**, **.nvmrc** / **engines.node**, **pyproject.toml**, **pom.xml**, etc."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload analyze handoff artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: analyze-handoff
+          path: analyze-handoff.json
+
+  generate-deploy-config:
+    name: Generate Deploy Config (Claude)
+    needs: analyze
+
+    if: >-
+      ${{ always() &&
+          needs.analyze.result == 'success' &&
+          (github.event_name != 'workflow_call' || inputs.skip-claude-deploy != true) }}
+
+    runs-on: ubuntu-latest
+
+    env:
+      EFFECTIVE_BASE_BRANCH: ${{ inputs.base-branch || github.ref_name }}
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.EFFECTIVE_BASE_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Detect missing deployment files
+        id: scaffold
+        shell: bash
+        env:
+          PROJECT_TYPE: ${{ needs.analyze.outputs.project_type }}
+          FRONTEND_TYPE: ${{ needs.analyze.outputs.frontend_project_type }}
+          REPO_SHAPE: ${{ needs.analyze.outputs.repo_shape }}
+          HAS_BE: ${{ needs.analyze.outputs.has_backend }}
+          BACKEND_REQUIRED: ${{ needs.analyze.outputs.backend_required }}
+          BACKEND_REASON: ${{ needs.analyze.outputs.backend_reason }}
+          DEPLOYMENT_MODE: ${{ needs.analyze.outputs.deployment_mode }}
+          FULLSTACK_LAYOUT: ${{ needs.analyze.outputs.fullstack_layout }}
+          PORT: ${{ needs.analyze.outputs.port }}
+          HEALTH_PATH: ${{ needs.analyze.outputs.health_check_path }}
+          PORT_SOURCE: ${{ needs.analyze.outputs.port_source }}
+          HEALTH_SOURCE: ${{ needs.analyze.outputs.health_source }}
+          SECRETS_MANAGER_REQUIRED: ${{ needs.analyze.outputs.secrets_manager_required }}
+          CONTAINER_SECRET_KEYS: ${{ needs.analyze.outputs.container_secret_keys }}
+          BACKEND_ROOT: ${{ needs.analyze.outputs.backend_root }}
+          FRONTEND_ROOT: ${{ needs.analyze.outputs.frontend_root }}
+        run: |
+          chmod +x .github/scripts/build-deploy-scaffold.sh
+          bash .github/scripts/build-deploy-scaffold.sh
+
+      - name: Verify ANTHROPIC_API_KEY
+        run: |
+          if [ -z "${{ secrets.ANTHROPIC_API_KEY }}" ]; then
+            echo "::error::ANTHROPIC_API_KEY secret is not set — required for Claude deploy config generation."
+            exit 1
+          fi
+          echo "ANTHROPIC_API_KEY is configured."
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Claude CLI
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Generate deploy config with Claude
+        id: claude
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ env.EFFECTIVE_BASE_BRANCH }}
+          SCAFFOLD_FILE: deploy-scaffold.md
+          NORMALIZE_UPLOADED_HTML: ${{ needs.analyze.outputs.project_type == 'uploaded-html-site' && 'true' || 'false' }}
+          PROJECT_TYPE: ${{ needs.analyze.outputs.project_type }}
+          FRONTEND_PROJECT_TYPE: ${{ needs.analyze.outputs.frontend_project_type }}
+          REPO_SHAPE: ${{ needs.analyze.outputs.repo_shape }}
+          HAS_FRONTEND: ${{ needs.analyze.outputs.has_frontend }}
+          HAS_BACKEND: ${{ needs.analyze.outputs.has_backend }}
+          BACKEND_REQUIRED: ${{ needs.analyze.outputs.backend_required }}
+          DEPLOYMENT_MODE: ${{ needs.analyze.outputs.deployment_mode }}
+          FULLSTACK_LAYOUT: ${{ needs.analyze.outputs.fullstack_layout }}
+          BACKEND_ROOT: ${{ needs.analyze.outputs.backend_root }}
+          FRONTEND_ROOT: ${{ needs.analyze.outputs.frontend_root }}
+          DOCKERFILE_PATH: ${{ needs.analyze.outputs.dockerfile_path }}
+          DOCKER_BUILD_CONTEXT: ${{ needs.analyze.outputs.docker_build_context }}
+          PORT: ${{ needs.analyze.outputs.port }}
+          HEALTH_CHECK_PATH: ${{ needs.analyze.outputs.health_check_path }}
+          SECRETS_MANAGER_REQUIRED: ${{ needs.analyze.outputs.secrets_manager_required }}
+          CONTAINER_SECRET_KEYS: ${{ needs.analyze.outputs.container_secret_keys }}
+          CLAUDE_MAX_RETRIES: "2"
+          AWS_REGION: ${{ vars.AWS_REGION || secrets.AWS_REGION || 'us-west-1' }}
+          AWS_ACCOUNT: ${{ secrets.AWS_ACCOUNT_ID || '' }}
+        run: |
+          chmod +x .github/scripts/claude-deploy-config.sh \
+            .github/scripts/normalize-uploaded-html-index.sh
+          .github/scripts/claude-deploy-config.sh
+
+      - name: Final Summary
+        if: always()
+        run: |
+          {
+            echo "## Claude AWS Strategy Result"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Project type | \`${{ needs.analyze.outputs.project_type }}\` |"
+            echo "| Repo shape | \`${{ needs.analyze.outputs.repo_shape }}\` |"
+            echo "| Deployment mode | \`${{ needs.analyze.outputs.deployment_mode }}\` |"
+            echo "| Target branch | \`${{ env.EFFECTIVE_BASE_BRANCH }}\` |"
+            echo "| Backend code in repo | ${{ needs.analyze.outputs.has_backend }} |"
+            echo "| Backend dependency (signals) | ${{ needs.analyze.outputs.backend_required }} |"
+            echo "| Backend confidence | ${{ needs.analyze.outputs.backend_confidence }} |"
+            echo "| Backend reason | ${{ needs.analyze.outputs.backend_reason }} |"
+            echo "| Need scaffold | \`${{ steps.scaffold.outputs.need_scaffold }}\` |"
+            echo "| Claude status | \`${{ steps.claude.outputs.claude_status }}\` |"
+            echo "| Files changed | \`${{ steps.claude.outputs.files_changed }}\` |"
+            echo "| Commit | \`${{ steps.claude.outputs.commit_sha }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,493 @@
+name: "Okta Proxy Setup"
+
+# Okta provision + add-members (SharePoint + automation API).
+# Callable from abcd-dev.yml after infra-provision, or run standalone via workflow_dispatch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployment-id:
+        description: "SharePoint Deployments list item ID"
+        required: true
+        type: string
+      app-id:
+        description: "Fallback deployment row ID"
+        required: false
+        type: string
+        default: ""
+      environment:
+        description: "dev | staging | prod (UpstreamUrlDev vs UpstreamUrlProd)"
+        required: false
+        type: string
+        default: dev
+      app-name:
+        description: "Okta app_name override"
+        required: false
+        type: string
+        default: ""
+      okta-domain:
+        description: "Override Okta custom domain"
+        required: false
+        type: string
+        default: ""
+      upstream-url:
+        description: "Upstream URL for provision (required unless infra-run-id set)"
+        required: false
+        type: string
+        default: ""
+      infra-run-id:
+        description: "GitHub Actions run ID — overrides SharePoint InfraRunId when set"
+        required: false
+        type: string
+        default: ""
+
+  workflow_call:
+    inputs:
+      deployment-id:
+        description: "SharePoint Deployments list item ID"
+        required: false
+        type: string
+        default: ""
+      app-id:
+        description: "Fallback deployment row ID"
+        required: false
+        type: string
+        default: ""
+      environment:
+        description: "dev | staging | prod (UpstreamUrlDev vs UpstreamUrlProd)"
+        required: false
+        type: string
+        default: dev
+      app-name:
+        description: "Okta app_name override"
+        required: false
+        type: string
+        default: ""
+      okta-domain:
+        description: "Override Okta custom domain"
+        required: false
+        type: string
+        default: ""
+      upstream-url:
+        description: "Upstream URL override (optional when infra-run-id set)"
+        required: false
+        type: string
+        default: ""
+      infra-run-id:
+        description: "Infra workflow run ID for upstream URL resolution"
+        required: false
+        type: string
+        default: ""
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+
+jobs:
+  okta:
+    name: "Okta Proxy Automation"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Read SharePoint gates (InfraSuccess / OktaSuccess / InfraRunId)
+        id: sp
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs.deployment-id || inputs.app-id }}
+          SP_DEPLOYMENT_ENVIRONMENT:       ${{ inputs.environment }}
+          SP_FIELD_OKTA_USERS:             ${{ vars.SHAREPOINT_FIELD_OKTA_USERS || 'OktaAccessUserList' }}
+          SP_FIELD_INFRA_SUCCESS_DEV:      ${{ vars.SP_FIELD_INFRA_SUCCESS_DEV || 'InfraSuccessDev' }}
+          SP_FIELD_INFRA_SUCCESS_PROD:     ${{ vars.SP_FIELD_INFRA_SUCCESS_PROD || 'InfraSuccessProd' }}
+          SP_FIELD_OKTA_SUCCESS_DEV:       ${{ vars.SP_FIELD_OKTA_SUCCESS_DEV || 'OktaSuccessDev' }}
+          SP_FIELD_OKTA_SUCCESS_PROD:      ${{ vars.SP_FIELD_OKTA_SUCCESS_PROD || 'OktaSuccessProd' }}
+          SP_FIELD_INFRA_RUN_ID_DEV:       ${{ vars.SP_FIELD_INFRA_RUN_ID_DEV || 'InfraRunIdDev' }}
+          SP_FIELD_INFRA_RUN_ID_PROD:      ${{ vars.SP_FIELD_INFRA_RUN_ID_PROD || 'InfraRunIdProd' }}
+          SP_FIELD_INFRA_SUCCESS:          ${{ vars.SP_FIELD_INFRA_SUCCESS || 'InfraSuccess' }}
+          SP_FIELD_OKTA_SUCCESS:           ${{ vars.SP_FIELD_OKTA_SUCCESS || 'OktaSuccess' }}
+          SP_FIELD_INFRA_RUN_ID:           ${{ vars.SP_FIELD_INFRA_RUN_ID || 'InfraRunId' }}
+          SP_APPS_LIST_ID:                 ${{ vars.SHAREPOINT_APPS_LIST_ID }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-fetch-deployment.sh
+          .github/scripts/sharepoint-fetch-deployment.sh
+
+      - name: Gate Okta on SharePoint (per environment)
+        id: sp_gate
+        env:
+          DEPLOY_ENV: ${{ inputs.environment }}
+          SKIP_OKTA_DEV: ${{ steps.sp.outputs.skip_okta_dev }}
+          SKIP_OKTA_PROD: ${{ steps.sp.outputs.skip_okta_prod }}
+        run: |
+          set -euo pipefail
+          ENV_LC="$(printf '%s' "${DEPLOY_ENV}" | tr '[:upper:]' '[:lower:]')"
+          SKIP=false
+          if printf '%s' "${ENV_LC}" | grep -qE 'prod|production'; then
+            [ "${SKIP_OKTA_PROD}" = "true" ] && SKIP=true
+            LABEL="OktaSuccessProd"
+          else
+            [ "${SKIP_OKTA_DEV}" = "true" ] && SKIP=true
+            LABEL="OktaSuccessDev"
+          fi
+          if [ "${SKIP}" = "true" ]; then
+            echo "::notice::${LABEL}=yes in SharePoint — skipping Okta provision for ${DEPLOY_ENV}."
+            echo "skip_okta=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "skip_okta=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Resolve infra run id (workflow input or SharePoint InfraRunId)
+        id: infra_rid
+        env:
+          DEPLOY_ENV: ${{ inputs.environment }}
+          SP_RID_DEV: ${{ steps.sp.outputs.infra_run_id_dev }}
+          SP_RID_PROD: ${{ steps.sp.outputs.infra_run_id_prod }}
+          SP_RID_LEGACY: ${{ steps.sp.outputs.infra_run_id }}
+        run: |
+          set -euo pipefail
+          RID="${{ inputs.infra-run-id }}"
+          ENV_LC="$(printf '%s' "${DEPLOY_ENV}" | tr '[:upper:]' '[:lower:]')"
+          SP_RID="${SP_RID_LEGACY}"
+          if printf '%s' "${ENV_LC}" | grep -qE 'prod|production'; then
+            [[ -n "${SP_RID_PROD}" && "${SP_RID_PROD}" != "null" ]] && SP_RID="${SP_RID_PROD}"
+          else
+            [[ -n "${SP_RID_DEV}" && "${SP_RID_DEV}" != "null" ]] && SP_RID="${SP_RID_DEV}"
+          fi
+          if [ -z "${RID}" ] && [ -n "${SP_RID}" ] && [ "${SP_RID}" != "null" ]; then
+            RID="${SP_RID}"
+            echo "::notice::Using InfraRunId from SharePoint (${DEPLOY_ENV}): ${RID}"
+          fi
+          echo "run_id=${RID}" >> "${GITHUB_OUTPUT}"
+
+      - name: Load infra outputs from prior run
+        id: infra_handoff
+        if: steps.infra_rid.outputs.run_id != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INFRA_RUN_ID: ${{ steps.infra_rid.outputs.run_id }}
+          INFRA_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/resolve-infra-handoff.sh
+          HDIR="/tmp/infra-handoff-${INFRA_RUN_ID}"
+          rm -rf "${HDIR}" 2>/dev/null || true
+          if gh run download "${INFRA_RUN_ID}" --name infra-handoff -D "${HDIR}" 2>/dev/null \
+            && [ -f "${HDIR}/infra-handoff.json" ]; then
+            jq -r 'to_entries[] | select(.value != null and (.value | tostring | length) > 0) | "\(.key)=\(.value)"' \
+              "${HDIR}/infra-handoff.json" | while IFS= read -r line; do
+              key="${line%%=*}"
+              val="${line#*=}"
+              host="${val#https://}"; host="${host#http://}"; host="${host%%/*}"
+              case "${key}" in
+                upstream_url_*|sharepoint_upstream_url_*)
+                  case "${host}" in
+                    *.elb.amazonaws.com|*.cloudfront.net) printf '%s\n' "${line}" ;;
+                    *) echo "::notice::okta handoff: ignoring non-infra ${key}=${val}" ;;
+                  esac
+                  ;;
+                backend_alb_dns_name*)
+                  case "${host}" in
+                    *.elb.amazonaws.com) printf '%s\n' "${line}" ;;
+                    *) echo "::notice::okta handoff: ignoring non-ELB ${key}=${val}" ;;
+                  esac
+                  ;;
+                *) printf '%s\n' "${line}" ;;
+              esac
+            done >> "${GITHUB_OUTPUT}"
+          else
+            .github/scripts/resolve-infra-handoff.sh
+          fi
+
+      - name: Select SharePoint / Okta URLs for environment
+        id: infra_env_url
+        if: steps.infra_rid.outputs.run_id != ''
+        env:
+          DEPLOY_ENV: ${{ inputs.environment }}
+          LIVE_DEV: ${{ steps.infra_handoff.outputs.sharepoint_live_url_dev || steps.infra_handoff.outputs.frontend_site_url_dev || steps.infra_handoff.outputs.public_url_dev }}
+          LIVE_PROD: ${{ steps.infra_handoff.outputs.sharepoint_live_url_prod || steps.infra_handoff.outputs.frontend_site_url_prod || steps.infra_handoff.outputs.public_url_prod }}
+          CF_DEV: ${{ steps.infra_handoff.outputs.sharepoint_upstream_url_dev || steps.infra_handoff.outputs.upstream_url_dev }}
+          CF_PROD: ${{ steps.infra_handoff.outputs.sharepoint_upstream_url_prod || steps.infra_handoff.outputs.upstream_url_prod }}
+          BACKEND_API_DEV: ${{ steps.infra_handoff.outputs.backend_api_public_url_dev || steps.infra_handoff.outputs.backend_api_public_url }}
+          BACKEND_API_PROD: ${{ steps.infra_handoff.outputs.backend_api_public_url_prod || steps.infra_handoff.outputs.backend_api_public_url }}
+          BACKEND_ALB_DEV: ${{ steps.infra_handoff.outputs.backend_alb_dns_name_dev || steps.infra_handoff.outputs.backend_alb_dns_name }}
+          BACKEND_ALB_PROD: ${{ steps.infra_handoff.outputs.backend_alb_dns_name_prod || steps.infra_handoff.outputs.backend_alb_dns_name }}
+          BACKEND_ROUTE53_DEV: ${{ steps.infra_handoff.outputs.backend_route53_alb_alias_fqdn_dev || steps.infra_handoff.outputs.backend_route53_alb_alias_fqdn }}
+          BACKEND_ROUTE53_PROD: ${{ steps.infra_handoff.outputs.backend_route53_alb_alias_fqdn_prod || steps.infra_handoff.outputs.backend_route53_alb_alias_fqdn }}
+        run: |
+          set -euo pipefail
+          ENV_LC="$(printf '%s' "${DEPLOY_ENV}" | tr '[:upper:]' '[:lower:]')"
+          if printf '%s' "${ENV_LC}" | grep -qE 'prod|production'; then
+            LIVE="${LIVE_PROD}"
+            CF="${CF_PROD}"
+            BACKEND_API="${BACKEND_API_PROD}"
+            BACKEND_ALB="${BACKEND_ALB_PROD}"
+            BACKEND_ROUTE53="${BACKEND_ROUTE53_PROD}"
+          else
+            LIVE="${LIVE_DEV}"
+            CF="${CF_DEV}"
+            BACKEND_API="${BACKEND_API_DEV}"
+            BACKEND_ALB="${BACKEND_ALB_DEV}"
+            BACKEND_ROUTE53="${BACKEND_ROUTE53_DEV}"
+          fi
+          if [ -n "${LIVE}" ]; then
+            echo "live_url=${LIVE}" >> "${GITHUB_OUTPUT}"
+            echo "frontend_site_url=${LIVE}" >> "${GITHUB_OUTPUT}"
+          fi
+          if [ -n "${CF}" ]; then
+            cf_host="$(printf '%s' "${CF}" | sed -e 's#^https\?://##' -e 's#/.*$##' -e 's/:.*$//')"
+            case "${cf_host}" in
+              *.cloudfront.net|*.elb.amazonaws.com)
+                echo "upstream_url=${CF}" >> "${GITHUB_OUTPUT}"
+                echo "frontend_cloudfront_url=${CF}" >> "${GITHUB_OUTPUT}"
+                ;;
+              *)
+                echo "::notice::infra_env_url: not using non-infra upstream ${CF} (expected ALB or CloudFront)"
+                ;;
+            esac
+          fi
+          echo "infra_env_url: upstream=${CF:-<empty>} live=${LIVE:-<empty>} backend_api=${BACKEND_API:-<empty>} backend_alb=${BACKEND_ALB:-<empty>} (env=${DEPLOY_ENV})"
+          if [ -n "${BACKEND_API}" ]; then
+            echo "backend_api_public_url=${BACKEND_API}" >> "${GITHUB_OUTPUT}"
+          fi
+          if [ -n "${BACKEND_ALB}" ]; then
+            alb_host="$(printf '%s' "${BACKEND_ALB}" | sed -e 's#^https\?://##' -e 's#/.*$##')"
+            case "${alb_host}" in
+              *.elb.amazonaws.com)
+                echo "backend_alb_dns_name=${BACKEND_ALB}" >> "${GITHUB_OUTPUT}"
+                ;;
+              *)
+                echo "::notice::infra_env_url: ignoring non-ELB backend alb ${BACKEND_ALB} (expected *.elb.amazonaws.com)"
+                ;;
+            esac
+          fi
+          if [ -n "${BACKEND_ROUTE53:-}" ]; then
+            echo "backend_route53_alb_alias_fqdn=${BACKEND_ROUTE53}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Resolve Okta app name
+        id: appname
+        env:
+          DEPLOY_ENV: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          APP="${{ steps.sp.outputs.app_name }}"
+          [ -z "${APP}" ] && APP="${{ inputs.app-name }}"
+          [ -z "${APP}" ] && APP="${GITHUB_REPOSITORY#*/}"
+          APP="$(printf '%s' "${APP}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/-\+/-/g; s/^-//; s/-$//')"
+          APP="${APP//_/-}"
+          test -n "${APP}"
+          ENV_LC="$(printf '%s' "${DEPLOY_ENV}" | tr '[:upper:]' '[:lower:]')"
+          # Match infra Terraform workspaces: dev → {base}-dev, prod → {base} (separate state dirs).
+          case "${ENV_LC}" in
+            prod|production)
+              case "${APP}" in
+                *-prod) APP="${APP%-prod}" ;;
+              esac
+              ;;
+            dev|development|*)
+              case "${APP}" in
+                *-dev) ;;
+                *) APP="${APP}-dev" ;;
+              esac
+              ;;
+          esac
+          echo "app_name=${APP}" >> "${GITHUB_OUTPUT}"
+
+      - name: Configure AWS credentials (ECS → ALB lookup)
+        if: steps.sp_gate.outputs.skip_okta != 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-west-1' }}
+
+      - name: Resolve Okta upstream URL
+        id: upstream
+        env:
+          OKTA_UPSTREAM_IN:        ${{ inputs.upstream-url || steps.infra_env_url.outputs.upstream_url || steps.sp.outputs.dev_upstream_url || steps.sp.outputs.prod_upstream_url }}
+          OKTA_LIVE_IN:            ${{ steps.infra_env_url.outputs.live_url || steps.infra_env_url.outputs.frontend_site_url || steps.sp.outputs.dev_live_url || steps.sp.outputs.prod_live_url }}
+          OKTA_CF_IN:              ${{ steps.infra_env_url.outputs.frontend_cloudfront_url }}
+          BACKEND_API_PUBLIC_URL:  ${{ steps.infra_env_url.outputs.backend_api_public_url || steps.infra_handoff.outputs.backend_api_public_url }}
+          BACKEND_ALB_DNS_NAME: ${{ steps.infra_env_url.outputs.backend_alb_dns_name || steps.infra_handoff.outputs.backend_alb_dns_name_prod || steps.infra_handoff.outputs.backend_alb_dns_name_dev || steps.infra_handoff.outputs.backend_alb_dns_name }}
+          BACKEND_ROUTE53_ALB_ALIAS_FQDN: ${{ steps.infra_env_url.outputs.backend_route53_alb_alias_fqdn || steps.infra_handoff.outputs.backend_route53_alb_alias_fqdn_prod || steps.infra_handoff.outputs.backend_route53_alb_alias_fqdn_dev || steps.infra_handoff.outputs.backend_route53_alb_alias_fqdn }}
+          BACKEND_ECS_CLUSTER_NAME: ${{ steps.infra_handoff.outputs.backend_ecs_cluster_name_prod || steps.infra_handoff.outputs.backend_ecs_cluster_name_dev || steps.infra_handoff.outputs.backend_ecs_cluster_name || steps.infra_handoff.outputs.ecs_cluster_name_prod || steps.infra_handoff.outputs.ecs_cluster_name_dev }}
+          BACKEND_ECS_SERVICE_NAME: ${{ steps.infra_handoff.outputs.backend_ecs_service_name_prod || steps.infra_handoff.outputs.backend_ecs_service_name_dev || steps.infra_handoff.outputs.backend_ecs_service_name || steps.infra_handoff.outputs.ecs_service_name_prod || steps.infra_handoff.outputs.ecs_service_name_dev }}
+          AWS_REGION: ${{ vars.AWS_REGION || 'us-west-1' }}
+          SP_GATE_SKIP:            ${{ steps.sp_gate.outputs.skip_okta }}
+        run: |
+          set -euo pipefail
+          if [ "${SP_GATE_SKIP}" = "true" ]; then
+            echo "skip_okta=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          LIVE="$(printf '%s' "${OKTA_LIVE_IN}" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          ENV_LC="$(printf '%s' "${{ inputs.environment }}" | tr '[:upper:]' '[:lower:]')"
+          if [ -z "${LIVE}" ]; then
+            if printf '%s' "${ENV_LC}" | grep -qE 'prod|production'; then
+              LIVE="$(printf '%s' "${{ steps.sp.outputs.prod_live_url }}" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            else
+              LIVE="$(printf '%s' "${{ steps.sp.outputs.dev_live_url }}" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            fi
+          fi
+          chmod +x .github/scripts/resolve-infra-upstream-url.sh
+          UPSTREAM_URL="$(printf '%s' "${OKTA_UPSTREAM_IN}" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          FRONTEND_CLOUDFRONT_URL="$(printf '%s' "${OKTA_CF_IN}" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          FRONTEND_SITE_URL="${LIVE}"
+          export UPSTREAM_URL FRONTEND_CLOUDFRONT_URL FRONTEND_SITE_URL
+          export BACKEND_API_PUBLIC_URL BACKEND_ALB_DNS_NAME BACKEND_ROUTE53_ALB_ALIAS_FQDN
+          if [ -z "${UPSTREAM_URL}" ] && [ -z "${FRONTEND_CLOUDFRONT_URL}" ]; then
+            if printf '%s' "${ENV_LC}" | grep -qE 'prod|production'; then
+              UPSTREAM_URL="$(printf '%s' "${{ steps.sp.outputs.prod_upstream_url }}" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            else
+              UPSTREAM_URL="$(printf '%s' "${{ steps.sp.outputs.dev_upstream_url }}" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            fi
+            export UPSTREAM_URL
+          fi
+          .github/scripts/resolve-infra-upstream-url.sh
+          UP="$(grep '^upstream_url=' "${GITHUB_OUTPUT}" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
+          UP_SOURCE="$(grep '^upstream_source=' "${GITHUB_OUTPUT}" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
+          echo "::notice::Okta upstream resolved: ${UP:-<empty>} (${UP_SOURCE:-unknown})"
+          DOMAIN="${{ inputs.okta-domain }}"
+          [ -z "${DOMAIN}" ] && DOMAIN="${{ steps.sp.outputs.domain }}"
+          if [ -n "${LIVE}" ]; then
+            DOMAIN="$(printf '%s' "${LIVE}" | sed -e 's#^https\?://##' -e 's#/.*$##' -e 's/:.*$//')"
+            echo "::notice::Okta domain from live/custom URL: ${DOMAIN}"
+          elif [ -n "${UP}" ] && { [ -z "${DOMAIN}" ] || printf '%s' "${DOMAIN}" | grep -qE '^(github|gitlab|bitbucket)\.'; }; then
+            DOMAIN="$(printf '%s' "${UP}" | sed -e 's#^https\?://##' -e 's#/.*$##' -e 's/:.*$//')"
+          fi
+          echo "domain=${DOMAIN}" >> "${GITHUB_OUTPUT}"
+          echo "live_url=${LIVE}" >> "${GITHUB_OUTPUT}"
+          if [ -z "${UP}" ]; then
+            echo "::warning::No upstream URL from infra outputs (CloudFront or backend ALB/API) — skipping Okta provision."
+            echo "skip_okta=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "upstream_url=${UP}" >> "${GITHUB_OUTPUT}"
+            echo "skip_okta=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Update SharePoint app URL (DevLiveURL / ProdLiveURL)
+        if: steps.sp_gate.outputs.skip_okta != 'true' && steps.upstream.outputs.skip_okta != 'true' && (inputs.deployment-id != '' || inputs.app-id != '')
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs.deployment-id || inputs.app-id }}
+          SP_DEPLOYMENT_ENVIRONMENT:       ${{ inputs.environment }}
+          SP_LIVE_URL:                     ${{ steps.upstream.outputs.live_url }}
+          SP_UPSTREAM_URL:                 ${{ steps.upstream.outputs.upstream_url }}
+          SP_FIELD_DEV_LIVE_URL:           ${{ vars.SP_FIELD_DEV_LIVE_URL || 'DevLiveURL' }}
+          SP_FIELD_PROD_LIVE_URL:          ${{ vars.SP_FIELD_PROD_LIVE_URL || 'ProdLiveURL' }}
+          SP_FIELD_DEV_UPSTREAM_URL:       ${{ vars.SP_FIELD_DEV_UPSTREAM_URL || 'UpstreamUrlDev' }}
+          SP_FIELD_PROD_UPSTREAM_URL:      ${{ vars.SP_FIELD_PROD_UPSTREAM_URL || 'UpstreamUrlProd' }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-update-deployment.sh
+          ENV_LC="$(printf '%s' "${SP_DEPLOYMENT_ENVIRONMENT}" | tr '[:upper:]' '[:lower:]')"
+          if printf '%s' "${ENV_LC}" | grep -qE 'prod|production'; then
+            LIVE_FIELD="${SP_FIELD_PROD_LIVE_URL:-ProdLiveURL}"
+            UPSTREAM_FIELD="${SP_FIELD_PROD_UPSTREAM_URL:-UpstreamUrlProd}"
+          else
+            LIVE_FIELD="${SP_FIELD_DEV_LIVE_URL:-DevLiveURL}"
+            UPSTREAM_FIELD="${SP_FIELD_DEV_UPSTREAM_URL:-UpstreamUrlDev}"
+          fi
+          if [ -n "${SP_LIVE_URL:-}" ] && [ -n "${LIVE_FIELD}" ]; then
+            echo "SharePoint: ${LIVE_FIELD} (custom)=${SP_LIVE_URL}"
+            .github/scripts/sharepoint-update-deployment.sh "${LIVE_FIELD}=${SP_LIVE_URL}" || \
+              echo "::warning::SharePoint: failed to set ${LIVE_FIELD}."
+          fi
+          if [ -n "${SP_UPSTREAM_URL:-}" ] && [ -n "${UPSTREAM_FIELD}" ] && [ "${UPSTREAM_FIELD}" != "${LIVE_FIELD}" ]; then
+            echo "SharePoint: ${UPSTREAM_FIELD} (CloudFront)=${SP_UPSTREAM_URL}"
+            .github/scripts/sharepoint-update-deployment.sh "${UPSTREAM_FIELD}=${SP_UPSTREAM_URL}" || \
+              echo "::warning::SharePoint: failed to set ${UPSTREAM_FIELD}."
+          fi
+
+      - name: Run Okta provision + add-members
+        id: okta
+        if: steps.sp_gate.outputs.skip_okta != 'true' && steps.upstream.outputs.skip_okta != 'true'
+        env:
+          OKTA_AUTOMATION_BASE_URL: ${{ secrets.OKTA_AUTOMATION_BASE_URL || vars.OKTA_AUTOMATION_BASE_URL }}
+          OKTA_AUTH_PROXY_ALB_DNS:  ${{ secrets.OKTA_AUTH_PROXY_ALB_DNS || vars.OKTA_AUTH_PROXY_ALB_DNS }}
+          OKTA_SIGN_OUT_URL:        ${{ vars.OKTA_SIGN_OUT_URL || 'https://infoblox.okta.com' }}
+          OKTA_APP_NAME:            ${{ steps.appname.outputs.app_name }}
+          OKTA_DOMAIN:              ${{ steps.upstream.outputs.domain }}
+          OKTA_UPSTREAM_URL:        ${{ steps.upstream.outputs.upstream_url }}
+          OKTA_USERS_JSON:          ${{ steps.sp.outputs.okta_users_json }}
+        run: |
+          set -euo pipefail
+          .github/scripts/okta-proxy-automation.sh
+
+      - name: Write Okta SAML fields to SharePoint
+        if: |
+          steps.sp_gate.outputs.skip_okta != 'true' &&
+          steps.upstream.outputs.skip_okta != 'true' &&
+          steps.okta.outputs.provision_response != '' &&
+          (inputs.deployment-id != '' || inputs.app-id != '')
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs.deployment-id || inputs.app-id }}
+          OKTA_PROVISION_JSON:             ${{ steps.okta.outputs.provision_response }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-write-okta-from-provision.sh
+          .github/scripts/sharepoint-write-okta-from-provision.sh
+
+      - name: Set OktaSuccess (dev or prod) on Deployments list
+        if: |
+          steps.sp_gate.outputs.skip_okta != 'true' &&
+          steps.upstream.outputs.skip_okta != 'true' &&
+          steps.okta.outputs.okta_status == 'success' &&
+          (inputs.deployment-id != '' || inputs.app-id != '')
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs.deployment-id || inputs.app-id }}
+          DEPLOY_ENV:                      ${{ inputs.environment }}
+          SP_FIELD_OKTA_SUCCESS_DEV:       ${{ vars.SP_FIELD_OKTA_SUCCESS_DEV || 'OktaSuccessDev' }}
+          SP_FIELD_OKTA_SUCCESS_PROD:      ${{ vars.SP_FIELD_OKTA_SUCCESS_PROD || 'OktaSuccessProd' }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-update-deployment.sh
+          ENV_LC="$(printf '%s' "${DEPLOY_ENV}" | tr '[:upper:]' '[:lower:]')"
+          if printf '%s' "${ENV_LC}" | grep -qE 'prod|production'; then
+            FIELD="${SP_FIELD_OKTA_SUCCESS_PROD:-OktaSuccessProd}"
+          else
+            FIELD="${SP_FIELD_OKTA_SUCCESS_DEV:-OktaSuccessDev}"
+          fi
+          .github/scripts/sharepoint-update-deployment.sh "${FIELD}=yes"
+          echo "::notice::SharePoint ${FIELD}=yes after successful Okta provision (${DEPLOY_ENV})."
+
+      - name: Okta step summary
+        if: always()
+        run: |
+          {
+            echo "## Okta Proxy Setup"
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| App name | \`${{ steps.appname.outputs.app_name }}\` |"
+            echo "| Domain | \`${{ steps.upstream.outputs.domain || '(none)' }}\` |"
+            echo "| Upstream | \`${{ steps.upstream.outputs.upstream_url || '(none)' }}\` |"
+            if [ "${{ steps.sp_gate.outputs.skip_okta }}" = "true" ]; then
+              echo "| Status | ⏭️ skipped (OktaSuccessDev/Prod=yes in SharePoint) |"
+            elif [ "${{ steps.upstream.outputs.skip_okta }}" = "true" ]; then
+              echo "| Status | ⏭️ skipped (no upstream URL) |"
+            elif [ "${{ steps.okta.outputs.okta_status }}" = "skipped" ]; then
+              echo "| Status | ⏭️ skipped (OKTA_AUTOMATION_BASE_URL not set) |"
+            else
+              echo "| Status | \`${{ steps.okta.outputs.okta_status || job.status }}\` |"
+              echo "| Group | \`${{ steps.okta.outputs.okta_group_name || '(n/a)' }}\` |"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"

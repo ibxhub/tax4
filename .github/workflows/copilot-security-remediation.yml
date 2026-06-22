@@ -1,0 +1,170 @@
+name: Copilot Security Remediation
+
+on:
+  workflow_call:
+    inputs:
+      remediation_prompt:
+        description: Security-only remediation prompt from backend submit API
+        required: true
+        type: string
+      target_branch:
+        description: Base branch to patch
+        required: false
+        default: dev
+        type: string
+      request_id:
+        description: ABCD request id for traceability
+        required: false
+        default: ''
+        type: string
+      runner_script:
+        description: Script path in target repository that invokes Copilot agent
+        required: false
+        default: .github/scripts/run-copilot-remediation.sh
+        type: string
+
+  workflow_dispatch:
+    inputs:
+      remediation_prompt:
+        description: Security-only remediation prompt from backend submit API
+        required: true
+        type: string
+      target_branch:
+        description: Base branch to patch
+        required: false
+        default: dev
+        type: string
+      request_id:
+        description: ABCD request id for traceability
+        required: false
+        default: ''
+        type: string
+      runner_script:
+        description: Script path in target repository that invokes Copilot agent
+        required: false
+        default: .github/scripts/run-copilot-remediation.sh
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+  security-events: read
+
+concurrency:
+  group: copilot-remediation-${{ github.repository }}-${{ inputs.target_branch }}
+  cancel-in-progress: false
+
+jobs:
+  remediate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout target branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_branch }}
+          fetch-depth: 0
+
+      - name: Validate prompt guardrails
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROMPT="${{ inputs.remediation_prompt }}"
+          if [[ ${#PROMPT} -lt 40 ]]; then
+            echo "Prompt too short"; exit 1
+          fi
+          if ! echo "$PROMPT" | grep -qi "Do NOT change business logic"; then
+            echo "Missing strict business-logic guardrail in prompt"; exit 1
+          fi
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Run Copilot remediation agent
+        shell: bash
+        env:
+          REMEDIATION_PROMPT: ${{ inputs.remediation_prompt }}
+          RUNNER_SCRIPT: ${{ inputs.runner_script }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$RUNNER_SCRIPT" ]]; then
+            echo "Missing remediation runner script: $RUNNER_SCRIPT"
+            echo "Add the script in target repo or pass a different runner_script input."
+            exit 1
+          fi
+          "$RUNNER_SCRIPT" "$REMEDIATION_PROMPT"
+
+      - name: Ensure no forbidden broad changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHANGED=$(git diff --name-only | wc -l | tr -d ' ')
+          if [[ "$CHANGED" -gt 60 ]]; then
+            echo "Too many files changed ($CHANGED); likely unsafe remediation scope"; exit 1
+          fi
+
+      - name: Detect no-op
+        id: diffcheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git diff --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create remediation branch
+        if: steps.diffcheck.outputs.changed == 'true'
+        id: branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          TS=$(date +%s)
+          BRANCH="copilot/security-remediation-${TS}"
+          git checkout -b "$BRANCH"
+          echo "name=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Commit changes
+        if: steps.diffcheck.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add -A
+          git commit -m "fix(security): remediation for sonar/trivy/github checks"
+
+      - name: Push branch
+        if: steps.diffcheck.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git push -u origin "${{ steps.branch.outputs.name }}"
+
+      - name: Open or update PR
+        if: steps.diffcheck.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: ${{ steps.branch.outputs.name }}
+          base: ${{ inputs.target_branch }}
+          title: "fix(security): Copilot remediation for failing checks"
+          body: |
+            ## Context
+            Automated security remediation triggered by ABCD submit pipeline.
+
+            ## Scope
+            - SonarQube / Trivy / GitHub security checks only
+            - No business logic or functional behavior changes allowed
+
+            ## Traceability
+            - Request ID: `${{ inputs.request_id }}`
+
+            ## Validation
+            - CI and security checks should be re-run on this PR.
+          labels: |
+            security
+            automated-pr
+            copilot

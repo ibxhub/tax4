@@ -1,0 +1,463 @@
+name: "AI · Implement JWT Redirect Auth"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Scans the codebase, detects the frontend stack, then creates a single GitHub
+# issue with complete implementation instructions and assigns it to the
+# GitHub Copilot coding agent.
+#
+# Copilot will:
+#   • Check out the repo, implement the JWT redirect flow, commit directly to
+#     the base branch (no PR overhead), close the issue when done.
+#
+# Required secrets
+#   GITHUB_TOKEN     – auto-provided
+#   CONFIG_API_KEY   – Bearer token for the auth-config API (if secured)
+#
+# Expected API response shape
+#   { "auth_endpoint": "https://...", "jwt_signature": "<secret-or-pubkey>" }
+# ──────────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_call:
+    inputs:
+      base-branch:
+        required: true
+        type: string
+      config-api-url:
+        required: true
+        type: string
+      domain:
+        required: false
+        type: string
+        default: "test.com"
+      jwt-storage-key:
+        required: false
+        type: string
+        default: "jwt_token"
+      expiry-buffer-seconds:
+        required: false
+        type: string
+        default: "30"
+      frontend-tech:
+        required: false
+        type: string
+        default: "auto-detect"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  create-issue:
+    name: "Scan & Assign to Copilot"
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── Fetch auth endpoint + JWT signature from config API ──────────────────
+      - name: Fetch auth config from API
+        id: config
+        env:
+          CONFIG_API_URL: ${{ inputs.config-api-url }}
+          CONFIG_API_KEY: ${{ secrets.CONFIG_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$CONFIG_API_URL" ]; then
+            echo "::error::config-api-url is required but was not provided."
+            exit 1
+          fi
+
+          # Attach Bearer token if CONFIG_API_KEY secret is set
+          AUTH_HEADER=""
+          [ -n "${CONFIG_API_KEY:-}" ] && AUTH_HEADER="-H \"Authorization: Bearer ${CONFIG_API_KEY}\""
+
+          echo "Calling config API: $CONFIG_API_URL"
+          RESPONSE=$(eval curl -sf \
+            -H "Accept: application/json" \
+            $AUTH_HEADER \
+            --max-time 15 \
+            "\"${CONFIG_API_URL}\"") || {
+            echo "::error::Config API call failed — check CONFIG_API_URL and CONFIG_API_KEY."
+            exit 1
+          }
+
+          if [ -z "$RESPONSE" ]; then
+            echo "::error::Config API returned an empty response."
+            exit 1
+          fi
+
+          AUTH_EP=$(echo "$RESPONSE" | jq -r '.auth_endpoint // .authEndpoint // .endpoint // empty')
+          JWT_SIG=$(echo "$RESPONSE" | jq -r '.jwt_signature // .jwtSecret // .secret // empty')
+
+          if [ -z "$AUTH_EP" ]; then
+            echo "::error::auth_endpoint is missing from the API response. Response: $RESPONSE"
+            exit 1
+          fi
+
+          if [ -z "$JWT_SIG" ]; then
+            echo "::error::jwt_signature is missing from the API response. Response: $RESPONSE"
+            exit 1
+          fi
+
+          # Mask the signature so it never appears in plain-text logs
+          echo "::add-mask::$JWT_SIG"
+
+          echo "auth_endpoint=$AUTH_EP" >> "$GITHUB_OUTPUT"
+          echo "jwt_signature=$JWT_SIG" >> "$GITHUB_OUTPUT"
+          echo "source=config API" >> "$GITHUB_OUTPUT"
+          echo "Fetched auth_endpoint : $AUTH_EP"
+          echo "JWT signature         : ***masked***"
+
+      # ── Checkout ─────────────────────────────────────────────────────────────
+      - name: Checkout base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base-branch }}
+          fetch-depth: 0
+
+      # ── Detect frontend stack ─────────────────────────────────────────────────
+      - name: Detect frontend stack
+        id: stack
+        run: |
+          TECH="${{ inputs.frontend-tech }}"
+          if [ "$TECH" = "auto-detect" ]; then
+            if   [ -f angular.json ];                                  then TECH="angular"
+            elif [ -f next.config.js ] || [ -f next.config.ts ];      then TECH="nextjs"
+            elif grep -qiE '"vue"'   package.json 2>/dev/null;        then TECH="vue"
+            elif grep -qiE '"react"' package.json 2>/dev/null;        then TECH="react"
+            else                                                            TECH="vanilla-js"
+            fi
+          fi
+          echo "tech=$TECH" >> "$GITHUB_OUTPUT"
+          echo "Detected stack: $TECH"
+
+          # Locate source root
+          SRC_ROOT="src"
+          for DIR in src app frontend client; do
+            [ -d "$DIR" ] && { SRC_ROOT="$DIR"; break; }
+          done
+          echo "src_root=$SRC_ROOT" >> "$GITHUB_OUTPUT"
+
+      # ── Collect existing auth/router file paths for context ────────────────
+      - name: Collect codebase context
+        id: context
+        env:
+          SRC_ROOT: ${{ steps.stack.outputs.src_root }}
+        run: |
+          # Find auth-related files
+          AUTH_FILES=$(find "${SRC_ROOT}" -type f \
+            \( -name "*.js" -o -name "*.ts" -o -name "*.jsx" -o -name "*.tsx" -o -name "*.vue" \) \
+            | xargs grep -liE "auth|token|jwt|login|session" 2>/dev/null | head -10 || true)
+
+          # Find router/entry files
+          ROUTER_FILES=""
+          for F in \
+            "${SRC_ROOT}/App.tsx" "${SRC_ROOT}/App.jsx" "${SRC_ROOT}/App.js" \
+            "${SRC_ROOT}/main.ts" "${SRC_ROOT}/main.js" "${SRC_ROOT}/index.ts" \
+            "${SRC_ROOT}/router/index.ts" "${SRC_ROOT}/router/index.js" \
+            "${SRC_ROOT}/app/layout.tsx" "${SRC_ROOT}/app/page.tsx" \
+            "src/app/app-routing.module.ts" "src/app/app.component.ts"; do
+            [ -f "$F" ] && ROUTER_FILES="$ROUTER_FILES $F"
+          done
+
+          ALL_FILES=$(echo "$AUTH_FILES $ROUTER_FILES" | tr ' ' '\n' | sort -u | tr '\n' ' ')
+
+          # Format as markdown list for the issue
+          FILE_LIST=""
+          for F in $ALL_FILES; do
+            [ -n "$F" ] && FILE_LIST="${FILE_LIST}\n- \`$F\`"
+          done
+          [ -z "$FILE_LIST" ] && FILE_LIST="\n- _(no existing auth files detected)_"
+
+          {
+            echo "file_list<<FILES_EOF"
+            printf "%b\n" "$FILE_LIST"
+            echo "FILES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # ── Create GitHub issue and assign to Copilot ────────────────────────────
+      - name: Create issue and assign to Copilot
+        id: issue
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const tech        = '${{ steps.stack.outputs.tech }}';
+            const srcRoot     = '${{ steps.stack.outputs.src_root }}';
+            const authEp      = '${{ steps.config.outputs.auth_endpoint }}';
+            const jwtSigSet   = '${{ steps.config.outputs.jwt_signature }}' !== '';
+            const configSrc   = '${{ steps.config.outputs.source }}';
+            const domain      = '${{ inputs.domain }}';
+            const jwtKey      = '${{ inputs.jwt-storage-key }}';
+            const buffer      = '${{ inputs.expiry-buffer-seconds }}';
+            const baseBranch  = '${{ inputs.base-branch }}';
+            const fileList    = `${{ steps.context.outputs.file_list }}`;
+            const runUrl      = `${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}`;
+
+            // ── Framework-specific implementation hints ───────────────────
+            const hints = {
+              react: {
+                files: [
+                  `\`${srcRoot}/utils/jwtAuth.js\` — JWT utilities and auth redirect logic`,
+                  `\`${srcRoot}/hooks/useJwtAuth.js\` — React hook that runs the auth flow`,
+                  `\`${srcRoot}/components/AuthGuard.jsx\` — wrapper component, renders children only when authenticated`,
+                ],
+                integration: `
+            **App.jsx / main entry**
+            \`\`\`jsx
+            import { useJwtAuth } from './hooks/useJwtAuth';
+
+            function App() {
+              useJwtAuth(); // runs on mount — handles redirect + token storage
+              return <RouterProvider router={router} />;
+            }
+            \`\`\`
+
+            **Protected routes** — wrap with \`<AuthGuard>\`:
+            \`\`\`jsx
+            <Route path="/dashboard" element={<AuthGuard><Dashboard /></AuthGuard>} />
+            \`\`\``,
+              },
+
+              nextjs: {
+                files: [
+                  `\`${srcRoot}/utils/jwtAuth.ts\` — JWT utilities`,
+                  `\`middleware.ts\` (repo root) — Next.js middleware for server-side token check`,
+                  `\`${srcRoot}/hooks/useJwtAuth.ts\` — client-side hook for URL param handling`,
+                ],
+                integration: `
+            **middleware.ts** handles server-side redirect, **useJwtAuth** handles the \`?jwt=\` callback client-side.
+            Call \`useJwtAuth()\` in the root layout or a shared client component.`,
+              },
+
+              vue: {
+                files: [
+                  `\`${srcRoot}/utils/jwtAuth.js\` — JWT utilities`,
+                  `\`${srcRoot}/composables/useJwtAuth.js\` — Vue composable`,
+                  `\`${srcRoot}/router/authGuard.js\` — Navigation guard`,
+                ],
+                integration: `
+            **router/index.js** — register the guard:
+            \`\`\`js
+            import { authGuard } from './authGuard';
+            router.beforeEach(authGuard);
+            \`\`\`
+            **App.vue** — call the composable to handle the \`?jwt=\` callback on load:
+            \`\`\`js
+            import { useJwtAuth } from './composables/useJwtAuth';
+            const { } = useJwtAuth();
+            \`\`\``,
+              },
+
+              angular: {
+                files: [
+                  `\`src/app/auth/jwt.service.ts\` — JWT utilities service`,
+                  `\`src/app/auth/auth.guard.ts\` — Route guard (CanActivate)`,
+                  `\`src/app/auth/auth-callback/auth-callback.component.ts\` — Handles \`?jwt=\` on return`,
+                ],
+                integration: `
+            **app-routing.module.ts**:
+            \`\`\`ts
+            { path: '**', canActivate: [AuthGuard] },
+            { path: 'auth-callback', component: AuthCallbackComponent }
+            \`\`\`
+            **app.module.ts** — provide \`JwtService\` and register the \`HTTP_INTERCEPTORS\`.`,
+              },
+
+              'vanilla-js': {
+                files: [
+                  `\`${srcRoot}/auth/jwtAuth.js\` — all JWT utilities and redirect logic`,
+                ],
+                integration: `
+            Add to the \`<head>\` of every HTML page before other scripts:
+            \`\`\`html
+            <script type="module" src="/auth/jwtAuth.js"></script>
+            \`\`\`
+            The module runs \`initJwtAuth()\` automatically on import.`,
+              },
+            };
+
+            const hint = hints[tech] || hints['vanilla-js'];
+            const filesSuggested = hint.files.map(f => `- ${f}`).join('\n');
+
+            const body = [
+              `## 🔐 Implement JWT Redirect Authentication`,
+              ``,
+              `> Triggered by workflow run [#${{ github.run_number }}](${runUrl})`,
+              ``,
+              `### Configuration`,
+              `| Setting | Value |`,
+              `|---------|-------|`,
+              `| Framework | \`${tech}\` |`,
+              `| Base Branch | \`${baseBranch}\` |`,
+              `| Auth Endpoint | \`${authEp}\` _(fetched from ${configSrc})_ |`,
+              `| Return Domain | \`${domain}\` |`,
+              `| localStorage Key | \`${jwtKey}\` |`,
+              `| Re-auth Buffer | ${buffer} seconds before token expiry |`,
+              `| JWT Signature | ${jwtSigSet ? '`process.env.JWT_SIGNATURE` _(secret stored in CI — read from env, never hardcode)_' : '_not provided_'} |`,
+              ``,
+              `### Existing files to be aware of`,
+              fileList,
+              ``,
+              `---`,
+              ``,
+              `## 🤖 Copilot — Full Implementation Spec`,
+              ``,
+              `Implement a complete JWT redirect authentication flow for the **${tech}** frontend.`,
+              `Commit everything **directly to \`${baseBranch}\`** — do NOT open a pull request.`,
+              ``,
+              `---`,
+              ``,
+              `### Files to create`,
+              filesSuggested,
+              ``,
+              `---`,
+              ``,
+              `### Behaviour — implement every step exactly`,
+              ``,
+              `#### Step 1 — On every page load`,
+              `\`\`\``,
+              `const token = localStorage.getItem('${jwtKey}')`,
+              ``,
+              `if (token exists):`,
+              `    payload = decodeJwtPayload(token)        // atob, no library`,
+              `    if isExpired(payload.exp):`,
+              `        clearAuth()`,
+              `        redirectToAuth()`,
+              `    else:`,
+              `        startExpiryTimer(payload.exp)`,
+              `else:`,
+              `    redirectToAuth()`,
+              `\`\`\``,
+              ``,
+              `#### Step 2 — redirectToAuth()`,
+              `\`\`\`js`,
+              `sessionStorage.setItem('auth_return_to', window.location.href)`,
+              `window.location.href = '${authEp}'`,
+              `\`\`\``,
+              ``,
+              `#### Step 3 — Handle ?jwt=<token> after returning from auth`,
+              `The auth service redirects back to: \`${domain}?jwt=<token>\``,
+              `\`\`\`js`,
+              `const params = new URLSearchParams(window.location.search)`,
+              `const jwtFromUrl = params.get('jwt')`,
+              ``,
+              `if (jwtFromUrl):`,
+              `    localStorage.setItem('${jwtKey}', jwtFromUrl)`,
+              `    history.replaceState({}, '', window.location.pathname)   // clean URL`,
+              `    const returnTo = sessionStorage.getItem('auth_return_to') || '/'`,
+              `    sessionStorage.removeItem('auth_return_to')`,
+              `    window.location.replace(returnTo)                        // restore page`,
+              `    startExpiryTimer(decodeJwtPayload(jwtFromUrl).exp)`,
+              `\`\`\``,
+              ``,
+              `#### Step 4 — startExpiryTimer(exp)`,
+              `\`\`\`js`,
+              `// exp is Unix seconds`,
+              `const msUntilReauth = (exp * 1000) - Date.now() - (${buffer} * 1000)`,
+              ``,
+              `if (msUntilReauth <= 0):`,
+              `    clearAuth()`,
+              `    redirectToAuth()`,
+              `    return`,
+              ``,
+              `// clear any previous timer`,
+              `clearTimeout(window.__jwtExpiryTimer)`,
+              ``,
+              `window.__jwtExpiryTimer = setTimeout(() => {`,
+              `    clearAuth()`,
+              `    redirectToAuth()`,
+              `}, msUntilReauth)`,
+              `\`\`\``,
+              ``,
+              `#### Step 5 — Helper utilities`,
+              `\`\`\`js`,
+              `function decodeJwtPayload(token) {`,
+              `    // Handle URL-safe base64 (replace - with + and _ with /)`,
+              `    const base64 = token.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')`,
+              `    return JSON.parse(atob(base64))`,
+              `}`,
+              ``,
+              `function isExpired(exp) {`,
+              `    return !exp || Date.now() >= exp * 1000`,
+              `}`,
+              ``,
+              `function clearAuth() {`,
+              `    localStorage.removeItem('${jwtKey}')`,
+              `    clearTimeout(window.__jwtExpiryTimer)`,
+              `}`,
+              ``,
+              `function getToken() {`,
+              `    return localStorage.getItem('${jwtKey}')`,
+              `}`,
+              `\`\`\``,
+              ``,
+              `---`,
+              ``,
+              `### Framework integration`,
+              hint.integration,
+              ``,
+              `---`,
+              ``,
+              `### JWT Signature`,
+              jwtSigSet
+                ? [
+                    `The JWT is signed with the secret stored in the environment variable \`JWT_SIGNATURE\`.`,
+                    `Use it **server-side only** (API middleware) to verify tokens before trusting claims.`,
+                    `On the **frontend**, only decode the base64 payload to read \`exp\` — do not expose the secret.`,
+                    ``,
+                    `\`\`\`js`,
+                    `// ✅ safe — frontend only reads the payload, never the signature`,
+                    `const payload = decodeJwtPayload(token)`,
+                    ``,
+                    `// ❌ never do this on the client`,
+                    `// const verified = jwt.verify(token, process.env.JWT_SIGNATURE)`,
+                    `\`\`\``,
+                  ].join('\n')
+                : `_JWT signature was not provided by the config API. Skip signature verification._`,
+              ``,
+              `### Edge cases to handle`,
+              `- Malformed JWT (split gives < 3 parts, atob throws) → catch error → \`clearAuth(); redirectToAuth()\``,
+              `- Missing \`exp\` claim in payload → treat as already expired → redirect`,
+              `- Negative or zero timer value → redirect immediately`,
+              `- \`?jwt=\` present with a token that is already expired → clear and redirect`,
+              `- Multiple rapid page loads → \`clearTimeout\` before setting a new timer to avoid double-redirect`,
+              ``,
+              `### Tests to add`,
+              `- [ ] No token → redirects to \`${authEp}\``,
+              `- [ ] Expired token → clears localStorage and redirects`,
+              `- [ ] Valid \`?jwt=\` param → token stored, URL cleaned, user navigated to \`auth_return_to\``,
+              `- [ ] Expiry timer fires → user redirected to auth`,
+              `- [ ] Malformed token → safe fallback to redirect`,
+            ].join('\n');
+
+            const { data: issue } = await github.rest.issues.create({
+              owner:     context.repo.owner,
+              repo:      context.repo.repo,
+              title:     `[Auth] Implement JWT redirect authentication (${tech})`,
+              body,
+              labels:    ['auth', 'security', 'automated'],
+              assignees: ['copilot'],
+            });
+
+            core.setOutput('number', String(issue.number));
+            core.setOutput('url',    issue.html_url);
+            console.log(`Issue created: ${issue.html_url}`);
+
+      # ── Job summary ───────────────────────────────────────────────────────────
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## JWT Redirect Auth — Issue Created"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Framework     | \`${{ steps.stack.outputs.tech }}\` |"
+            echo "| Auth Endpoint | \`${{ steps.config.outputs.auth_endpoint }}\` (from ${{ steps.config.outputs.source }}) |"
+            echo "| JWT Signature | ${{ steps.config.outputs.jwt_signature != '' && 'Fetched ✅' || 'Not provided' }} |"
+            echo "| Domain        | \`${{ inputs.domain }}\` |"
+            echo "| Storage Key   | \`${{ inputs.jwt-storage-key }}\` |"
+            echo "| Buffer        | ${{ inputs.expiry-buffer-seconds }}s |"
+            echo "| GitHub Issue  | [#${{ steps.issue.outputs.number }}](${{ steps.issue.outputs.url }}) → assigned to Copilot |"
+          } >> "$GITHUB_STEP_SUMMARY"

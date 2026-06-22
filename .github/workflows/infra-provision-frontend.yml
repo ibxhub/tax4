@@ -1,0 +1,162 @@
+name: "Infra — Frontend"
+
+# Provisions frontend stacks only (terraform-cd). Same input pattern as Infra — Backend (no extra resolve job).
+# Run alone or from infra-provision.yml / orchestrator.
+#
+# Callers should pass github-repository-name: {base}-dev (dev) or {base} (prod). See infra-provision.yml.
+# Cross-repo: ibxhub/ABCD-Terraform-Deployment must allow this caller (Actions → General → Access).
+
+on:
+  workflow_dispatch:
+    inputs:
+      app-type:
+        description: "Stack label (e.g. react)"
+        required: true
+        type: string
+        default: react
+      environment:
+        required: true
+        type: string
+        default: dev
+      github-repository-name:
+        description: "Terraform project-name (e.g. my-app-dev or my-app for prod). Leave empty to resolve from repo + environment."
+        required: false
+        type: string
+        default: ""
+      has-frontend:
+        required: true
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "true"
+
+  workflow_call:
+    inputs:
+      app-type:
+        required: true
+        type: string
+      environment:
+        required: true
+        type: string
+        default: dev
+      github-repository-name:
+        required: false
+        type: string
+        default: ""
+      has-frontend:
+        required: true
+        type: string
+
+    outputs:
+      frontend_bucket_id:
+        value: ${{ jobs.validate-frontend-outputs.outputs.frontend_bucket_id }}
+      frontend_cloudfront_distribution_id:
+        value: ${{ jobs.validate-frontend-outputs.outputs.frontend_cloudfront_distribution_id }}
+      frontend_cloudfront_domain_name:
+        value: ${{ jobs.validate-frontend-outputs.outputs.frontend_cloudfront_domain_name }}
+      frontend_cloudfront_url:
+        value: ${{ jobs.validate-frontend-outputs.outputs.frontend_cloudfront_url }}
+      frontend_custom_domain_name:
+        value: ${{ jobs.validate-frontend-outputs.outputs.frontend_custom_domain_name }}
+      frontend_site_url:
+        value: ${{ jobs.validate-frontend-outputs.outputs.frontend_site_url }}
+
+jobs:
+  resolve-project-name:
+    name: Normalize project name
+    runs-on: ubuntu-latest
+    outputs:
+      project_name: ${{ steps.project_name.outputs.project_name }}
+    steps:
+      - id: project_name
+        env:
+          RAW_NAME: ${{ inputs['github-repository-name'] || github.event.repository.name }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          GITHUB_REPO_NAME_INPUT: ${{ inputs['github-repository-name'] }}
+        run: |
+          set -euo pipefail
+          BASE="${RAW_NAME//_/-}"
+          if [ -z "${BASE}" ]; then
+            echo "::error::project name is empty after normalization" >&2
+            exit 1
+          fi
+          case "${ENVIRONMENT}" in
+            prod|production)
+              case "${BASE}" in
+                *-prod) BASE="${BASE%-prod}" ;;
+              esac
+              ;;
+          esac
+          # workflow_dispatch without explicit name: apply env suffix like infra-provision.yml
+          if [ -z "${GITHUB_REPO_NAME_INPUT}" ]; then
+            case "${ENVIRONMENT}" in
+              prod|production)
+                ;;
+              dev|development|*)
+                case "${BASE}" in
+                  *-dev) ;;
+                  *) BASE="${BASE}-dev" ;;
+                esac
+                ;;
+            esac
+          fi
+          echo "project_name=${BASE}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Frontend infra inputs"
+            echo ""
+            echo "| Input | Value |"
+            echo "|-------|-------|"
+            echo "| environment | \`${ENVIRONMENT}\` |"
+            echo "| project-name (→ ABCD) | \`${BASE}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  provision-frontend:
+    name: Provision frontend infrastructure
+    needs: resolve-project-name
+    uses: ibxhub/ABCD-Terraform-Deployment/.github/workflows/frontend.yml@dev-frontend
+    with:
+      environment: ${{ inputs.environment }}
+      project-name: ${{ needs.resolve-project-name.outputs.project_name }}
+      has-frontend: ${{ inputs['has-frontend'] }}
+      app-type: ${{ inputs['app-type'] }}
+    secrets:
+      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+      GH_PAT: ${{ secrets.GH_PAT }}
+      TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+
+  validate-frontend-outputs:
+    name: Validate frontend Terraform outputs
+    needs: [resolve-project-name, provision-frontend]
+    if: always() && needs.provision-frontend.result == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      frontend_bucket_id: ${{ steps.pass.outputs.frontend_bucket_id }}
+      frontend_cloudfront_distribution_id: ${{ steps.pass.outputs.frontend_cloudfront_distribution_id }}
+      frontend_cloudfront_domain_name: ${{ steps.pass.outputs.frontend_cloudfront_domain_name }}
+      frontend_cloudfront_url: ${{ steps.pass.outputs.frontend_cloudfront_url }}
+      frontend_custom_domain_name: ${{ steps.pass.outputs.frontend_custom_domain_name }}
+      frontend_site_url: ${{ steps.pass.outputs.frontend_site_url }}
+    steps:
+      - name: Checkout (validation script)
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/scripts/validate-frontend-infra-outputs.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Require non-empty, environment-scoped outputs
+        id: pass
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          FRONTEND_BUCKET_ID: ${{ needs.provision-frontend.outputs.bucket_id }}
+          FRONTEND_SITE_URL: ${{ needs.provision-frontend.outputs.site_url }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/validate-frontend-infra-outputs.sh
+          echo "frontend_bucket_id=${FRONTEND_BUCKET_ID}" >> "$GITHUB_OUTPUT"
+          echo "frontend_cloudfront_distribution_id=${{ needs.provision-frontend.outputs.cloudfront_distribution_id }}" >> "$GITHUB_OUTPUT"
+          echo "frontend_cloudfront_domain_name=${{ needs.provision-frontend.outputs.cloudfront_domain_name }}" >> "$GITHUB_OUTPUT"
+          echo "frontend_cloudfront_url=${{ needs.provision-frontend.outputs.cloudfront_url }}" >> "$GITHUB_OUTPUT"
+          echo "frontend_custom_domain_name=${{ needs.provision-frontend.outputs.custom_domain_name }}" >> "$GITHUB_OUTPUT"
+          echo "frontend_site_url=${FRONTEND_SITE_URL}" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,1086 @@
+name: "ABCD Deploy Pipeline (DEV)"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Upload-agnostic deploy pipeline — entry point for all three scenarios:
+#
+#   • First upload  — code lands on dev branch after zip extraction
+#   • Re-upload     — user fixes scan issues and re-uploads the zip
+#   • Feature update — new feature branch or PR with additional changes
+#
+# Job graph:
+#
+#   OKTA (Deployment_Type=OKTA): security-scan → stack-analysis → infra-provision → okta-proxy-* → summary
+#   HTML (Deployment_Type=HTML): security-scan (SonarQube only) → merge to dev on pass.
+#     On Sonar fail: fix manually and re-upload via UI (UI creates feature branch); redeploy.
+#
+# First deploy vs second deploy (SharePoint gates on the Deployments row):
+#
+#   Per-env SharePoint gates: InfraSuccessDev/Prod, OktaSuccessDev/Prod, InfraRunIdDev/Prod.
+#   When isDev+isProd: dev failure blocks prod; dev success + prod failure retries prod only.
+#
+# Gate: stack-analysis runs after security-scan succeeds.
+#       SonarQube passes only when open issue count is 0.
+#
+# Required secrets:
+#   SONAR_TOKEN, SONAR_HOST_URL
+#   WIZ_CLIENT_ID, WIZ_CLIENT_SECRET
+#   AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET
+#   GITHUB_TOKEN, GH_PAT (Copilot issue assign + PR merge in stack-analysis)
+#   AWS_ROLE_ARN (used by nested infra-provision / deploy-cd-dev)
+#
+# Required variables:
+#   SHAREPOINT_SITE_ID_DEV, SHAREPOINT_LIST_ID_DEV, SHAREPOINT_FOLDER_DEV
+#   SHAREPOINT_DEPLOYMENTS_LIST_ID_DEV (Deployments row: SonarcubeStatus, BuildCheckStatus, Status, …)
+#   SP_FIELD_DEV_LIVE_URL / SP_FIELD_PROD_LIVE_URL     (default DevLiveURL / ProdLiveURL)
+#   SP_FIELD_DEV_UPSTREAM_URL / SP_FIELD_PROD_UPSTREAM_URL (default UpstreamUrlDev / UpstreamUrlProd)
+#   SP_FIELD_INFRA_SUCCESS_DEV/PROD, OKTA_SUCCESS_DEV/PROD, INFRA_RUN_ID_DEV/PROD (+ legacy InfraSuccess/OktaSuccess)
+#   AWS_REGION  (optional — defaults to us-east-1)
+#
+# ──────────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_dispatch:
+    inputs:
+      base-branch:
+        description: "Branch with app code. Leave empty to use the branch selected when running this workflow (recommended for feature branches)."
+        required: false
+        type: string
+        default: ""
+      environment:
+        description: "Deployment environment (e.g. dev, staging, prod)"
+        required: false
+        type: string
+        default: dev
+      port:
+        description: "Application port"
+        required: false
+        type: string
+        default: "8074"
+      health-check-path:
+        description: "Health check path"
+        required: false
+        type: string
+        default: "/ping"
+      app-id:
+        description: "Application ID — written to SharePoint AppId column on report items"
+        required: false
+        type: string
+        default: ""
+      deployment-id:
+        description: "SharePoint Deployments list item ID — SonarcubeStatus, BuildCheckStatus, Status (falls back to app-id)"
+        required: false
+        type: string
+        default: ""
+      isDev:
+        description: "Deploy infrastructure to the dev environment"
+        required: false
+        type: boolean
+        default: true
+      isProd:
+        description: "Deploy infrastructure to the prod environment"
+        required: false
+        type: boolean
+        default: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+permissions:
+  actions: write
+  contents: write
+  issues: write
+  pull-requests: write
+  deployments: write
+
+jobs:
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # SharePoint — mark pipeline In Progress as soon as the workflow starts
+  # ────────────────────────────────────────────────────────────────────────────
+  sharepoint-mark-in-progress:
+    name: "SharePoint — mark In Progress"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (for scripts)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Update Deployments list — Status In Progress
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID_DEV }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID_DEV }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET_DEV }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID_DEV }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID_DEV }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs.deployment-id || inputs.app-id }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-update-deployment.sh
+          .github/scripts/sharepoint-update-deployment.sh \
+            "Status=In Progress" \
+            "HasFailure=No" \
+            "LastRun=$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
+            "GithubBranchName=${{ inputs.base-branch || github.ref_name }}"
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Read Deployment_Type from SharePoint (OKTA = full pipeline, HTML = Sonar only)
+  # ────────────────────────────────────────────────────────────────────────────
+  resolve-deployment-type:
+    name: "Resolve Deployment_Type (SharePoint)"
+    runs-on: ubuntu-latest
+    outputs:
+      deployment_type: ${{ steps.resolve.outputs.deployment_type }}
+      user_profile_type: ${{ steps.resolve.outputs.user_profile_type }}
+    steps:
+      - name: Checkout (for scripts)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Read Deployment_Type from SharePoint
+        id: resolve
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID_DEV }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID_DEV }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET_DEV }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID_DEV }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID_DEV }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs.deployment-id || inputs.app-id }}
+          SP_FIELD_DEPLOYMENT_TYPE:        ${{ vars.SP_FIELD_DEPLOYMENT_TYPE || 'Deployment_Type' }}
+          SP_FIELD_USER_PROFILE_TYPE:      ${{ vars.SP_FIELD_USER_PROFILE_TYPE || 'UserProfileType' }}
+        run: |
+          set -euo pipefail
+          DEPLOYMENT_TYPE="okta"
+          USER_PROFILE_TYPE=""
+          if [[ -n "${SP_DEPLOYMENT_ITEM_ID:-}" ]]; then
+            chmod +x .github/scripts/sharepoint-fetch-deployment.sh
+            .github/scripts/sharepoint-fetch-deployment.sh
+            SP_TYPE="$(grep '^deployment_type=' "${GITHUB_OUTPUT}" | tail -1 | cut -d= -f2- || true)"
+            [[ "${SP_TYPE}" == "html" ]] && DEPLOYMENT_TYPE="html"
+            USER_PROFILE_TYPE="$(grep '^user_profile_type=' "${GITHUB_OUTPUT}" | tail -1 | cut -d= -f2- || true)"
+          else
+            echo "::warning::No deployment-id/app-id — defaulting Deployment_Type to OKTA (full pipeline)."
+          fi
+          echo "deployment_type=${DEPLOYMENT_TYPE}" >> "${GITHUB_OUTPUT}"
+          echo "user_profile_type=${USER_PROFILE_TYPE}" >> "${GITHUB_OUTPUT}"
+          echo "Deployment_Type resolved: ${DEPLOYMENT_TYPE}"
+          echo "UserProfileType resolved: ${USER_PROFILE_TYPE:-<empty>}"
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Job 1 — Combined security scan
+  #
+  # Runs first (no needs). SonarQube and Wiz run sequentially so Wiz can be
+  # collected even when Sonar finds issues (exit deferred to the final step).
+  # Sonar wait uses .scannerwork/report-task.txt ceTaskUrl (not /api/ce/component).
+  #
+  # security-scan-run-${{inputs.app-id}}-${{ github.run_number }}.json (built from combined-security-report.json) is ALWAYS
+  # uploaded (if: always()). It includes sonarqube, wiz, overallStatus, and wizIssues
+  # (full Wiz envelope including wizCliFullOutput when the CLI emitted wiz-scan-out.json).
+  #
+  # The job fails at the final "gate" step when Sonar has any open issues or Wiz fails,
+  # which blocks stack-analysis and downstream jobs.
+  # ────────────────────────────────────────────────────────────────────────────
+  security-scan:
+    name: "1 · Security Scan (SonarQube + Wiz)"
+    needs: [resolve-deployment-type]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      overall_status:     ${{ steps.merge.outputs.overall_status }}
+      sonar_quality_gate: ${{ steps.sonar-report.outputs.quality_gate }}
+      sonar_total_issues: ${{ steps.sonar-report.outputs.total }}
+      wiz_result:         ${{ steps.wiz-normalise.outputs.wiz_result }}
+
+    steps:
+      - name: Checkout base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base-branch || github.ref_name }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive project key and scan metadata
+        id: init
+        run: |
+          set -euo pipefail
+          PROJECT_KEY="${GITHUB_REPOSITORY#*/}"
+          if [ -z "${PROJECT_KEY}" ]; then
+            echo "::error::Cannot derive SonarQube project key from GITHUB_REPOSITORY=${GITHUB_REPOSITORY}" >&2
+            exit 1
+          fi
+          echo "project_key=${PROJECT_KEY}" >> "$GITHUB_OUTPUT"
+          echo "Project key: ${PROJECT_KEY} | Branch: ${{ inputs.base-branch || github.ref_name }}"
+
+      - name: Patch Dockerfile HEALTHCHECK for SonarQube (docker:S7026)
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/fix-docker-healthcheck.sh
+          .github/scripts/fix-docker-healthcheck.sh --in-place-all
+
+      # ── SonarQube ──────────────────────────────────────────────────────────
+      - name: Run SonarQube scan
+        id: sonar-scan
+        uses: SonarSource/sonarqube-scan-action@v6
+        env:
+          SONAR_TOKEN:    ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        with:
+          args: >
+            -Dsonar.projectKey=${{ steps.init.outputs.project_key }}
+            -Dsonar.branch.name=${{ inputs.base-branch || github.ref_name }}
+            -Dsonar.scm.revision=${{ github.sha }}
+            -Dsonar.exclusions=**/.github/workflows/**,**/secrets.json,**/secrets.json.example,**/*.db,**/fixtures/**
+
+      # Waits on report-task.txt ceTaskUrl (this run's task), then fetches gate + issues by analysisId.
+      - name: Fetch SonarQube quality gate and issues
+        id: sonar-report
+        env:
+          SONAR_TOKEN:         ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL:      ${{ secrets.SONAR_HOST_URL }}
+          PROJECT_KEY:         ${{ steps.init.outputs.project_key }}
+          SCAN_BRANCH:         ${{ inputs.base-branch || github.ref_name }}
+          GITHUB_RUN_NUMBER:   ${{ github.run_number }}
+          CE_POLL_TIMEOUT_SEC: "900"
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sonar-fetch-quality-gate.sh
+          .github/scripts/sonar-fetch-quality-gate.sh
+
+      # ── Wiz (wizcli v1 — 0.x EOL 2026-04-15; Wiz-Inc/github-actions is not public) ─
+      # policy hits do not fail this step; the merge/gate steps evaluate result.
+      # HTML path: SonarQube only — skip Wiz.
+      - name: Run Wiz code scan
+        if: needs.resolve-deployment-type.outputs.deployment_type != 'html'
+        id: wiz-scan
+        env:
+          WIZ_CLIENT_ID:     ${{ secrets.WIZ_CLIENT_ID }}
+          WIZ_CLIENT_SECRET: ${{ secrets.WIZ_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${WIZ_CLIENT_ID:-}" ] || [ -z "${WIZ_CLIENT_SECRET:-}" ]; then
+            echo "::warning::WIZ_CLIENT_ID / WIZ_CLIENT_SECRET not set — skipping Wiz scan"
+            echo '{"result":"UNAVAILABLE","vulnerabilities":[],"summary":{}}' > wiz-raw.json
+            exit 0
+          fi
+
+          # wizcli v1 has no --exclude; stage repo without .github (CI workflows/scripts).
+          # wizcli binary lives under RUNNER_TEMP so it is never part of the scan tree.
+          WIZCLI="${RUNNER_TEMP}/wizcli"
+          SCAN_ROOT="${RUNNER_TEMP}/wiz-scan-root"
+          curl -fsSL "https://downloads.wiz.io/v1/wizcli/latest/wizcli-linux-amd64" -o "${WIZCLI}"
+          chmod +x "${WIZCLI}"
+          "${WIZCLI}" version
+          "${WIZCLI}" auth --id "${WIZ_CLIENT_ID}" --secret "${WIZ_CLIENT_SECRET}"
+
+          rm -rf "${SCAN_ROOT}"
+          mkdir -p "${SCAN_ROOT}"
+          rsync -a --exclude '.github' ./ "${SCAN_ROOT}/"
+
+          SCAN_EXIT=0
+          "${WIZCLI}" dir scan \
+            --path "${SCAN_ROOT}" \
+            --policy "Default vulnerabilities policy" \
+            -o wiz-scan-out.json,json \
+            || SCAN_EXIT=$?
+
+          if [ "${SCAN_EXIT}" -eq 0 ]; then
+            RESULT="PASSED"
+          else
+            RESULT="FAILED"
+          fi
+
+          if [ -f wiz-scan-out.json ]; then
+            jq --arg result "${RESULT}" '. + {result: $result}' wiz-scan-out.json > wiz-raw.json
+          else
+            jq -n --arg result "${RESULT}" \
+              '{result: $result, vulnerabilities: [], summary: {}}' > wiz-raw.json
+          fi
+
+          echo "Wiz — exit=${SCAN_EXIT} result=${RESULT}"
+
+      - name: Normalise Wiz output
+        if: needs.resolve-deployment-type.outputs.deployment_type != 'html'
+        id: wiz-normalise
+        run: |
+          set -euo pipefail
+          if [ ! -f wiz-raw.json ]; then
+            echo '{"result":"UNAVAILABLE","vulnerabilities":[],"summary":{}}' > wiz-raw.json
+            echo "wiz_result=UNAVAILABLE" >> "$GITHUB_OUTPUT"
+            echo "::warning::wiz-raw.json not produced — marking result as UNAVAILABLE"
+          else
+            WIZ_RESULT=$(jq -r '.result // "UNKNOWN"' wiz-raw.json)
+            if [ -f wiz-scan-out.json ]; then
+              FINDINGS=$(jq '[.result.libraries // [] | .[] | .vulnerabilities // [] | .[]] | length' wiz-scan-out.json 2>/dev/null || echo 0)
+              SECRETS=$(jq '[.result.secrets // [] | .[]] | length' wiz-scan-out.json 2>/dev/null || echo 0)
+              LICENSES=$(jq 'if (.result.licenseFindings | type) == "array" then (.result.licenseFindings | length) elif (.result.licenses | type) == "array" then (.result.licenses | length) else 0 end' wiz-scan-out.json 2>/dev/null || echo 0)
+              TOTAL_FINDINGS=$((FINDINGS + SECRETS + LICENSES))
+              if [ "${TOTAL_FINDINGS}" -gt 0 ] && [ "${WIZ_RESULT}" = "PASSED" ]; then
+                WIZ_RESULT="PASSED_WITH_FINDINGS"
+                echo "::notice::Wiz policy passed but ${TOTAL_FINDINGS} finding(s) detected — treating as PASSED_WITH_FINDINGS for issue reporting"
+              fi
+            fi
+            echo "wiz_result=${WIZ_RESULT}" >> "$GITHUB_OUTPUT"
+            echo "Wiz — Result: ${WIZ_RESULT}"
+          fi
+
+      # ── Merge into one combined report ─────────────────────────────────────
+      - name: Merge SonarQube + Wiz into combined security report
+        id: merge
+        env:
+          DEPLOYMENT_TYPE: ${{ needs.resolve-deployment-type.outputs.deployment_type }}
+        run: |
+          set -euo pipefail
+
+          if [ "${DEPLOYMENT_TYPE}" = "html" ]; then
+            jq -n \
+              --slurpfile sonar sonar-raw.json \
+              --arg branch "${{ inputs.base-branch || github.ref_name }}" \
+              --arg run    "${{ github.run_number }}" \
+              --arg ts     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{
+                 generatedAt:   $ts,
+                 runNumber:     $run,
+                 branch:        $branch,
+                 deploymentType: "HTML",
+                 sonarqube:     $sonar[0],
+                 wiz:           {result: "SKIPPED", note: "HTML deployment — SonarQube only"},
+                 overallStatus: (
+                   if (($sonar[0].issues.total // 0) != 0) then "FAILED" else "PASSED" end
+                 )
+               }' > combined-security-report.json
+          else
+            jq -n \
+              --slurpfile sonar sonar-raw.json \
+              --slurpfile wiz   wiz-raw.json \
+              --arg branch "${{ inputs.base-branch || github.ref_name }}" \
+              --arg run    "${{ github.run_number }}" \
+              --arg ts     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{
+                 generatedAt:   $ts,
+                 runNumber:     $run,
+                 branch:        $branch,
+                 deploymentType: "OKTA",
+                 sonarqube:     $sonar[0],
+                 wiz:           $wiz[0],
+                 overallStatus: (
+                   if (($sonar[0].issues.total // 0) != 0) or
+                      (($wiz[0].result // "PASSED") != "PASSED")
+                   then "FAILED" else "PASSED" end
+                 )
+               }' > combined-security-report.json
+          fi
+
+          OVERALL=$(jq -r '.overallStatus' combined-security-report.json)
+          echo "overall_status=${OVERALL}" >> "$GITHUB_OUTPUT"
+          echo "Combined security report — overallStatus: ${OVERALL} (Deployment_Type=${DEPLOYMENT_TYPE})"
+
+      # ── Wiz envelope for the combined report (always — pass, fail, or skipped) ──
+      # Builds a temporary JSON object; embed step merges it as .wizIssues on the
+      # combined report (no separate SharePoint files for Wiz).
+      - name: Compose Wiz envelope (embed into combined report)
+        if: always() && needs.resolve-deployment-type.outputs.deployment_type != 'html'
+        run: |
+          set -euo pipefail
+          if [ ! -f wiz-raw.json ]; then
+            echo '{"result":"UNAVAILABLE","vulnerabilities":[],"summary":{}}' > wiz-raw.json
+          fi
+          TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if [ -f wiz-scan-out.json ]; then
+            FULL_KEYS=$(jq -c 'if type == "object" then keys elif type == "array" then ["_root_array"] else [] end' wiz-scan-out.json)
+            ISSUE_NOTE="wizCliFullOutput is the verbatim JSON from wizcli dir scan (all issues / fields the CLI emitted for this run)."
+            jq -n \
+              --arg ts "${TS}" \
+              --arg repo "${{ github.repository }}" \
+              --arg branch "${{ inputs.base-branch || github.ref_name }}" \
+              --arg run "${{ github.run_number }}" \
+              --arg sha "${{ github.sha }}" \
+              --arg wizOutcome "${{ steps.wiz-normalise.outputs.wiz_result }}" \
+              --arg workflow "${{ github.workflow }}" \
+              --argjson fullKeys "${FULL_KEYS}" \
+              --arg issueNote "${ISSUE_NOTE}" \
+              --slurpfile wiz wiz-raw.json \
+              --slurpfile raw wiz-scan-out.json \
+              '{
+                metadata: {
+                  artifact:       "wiz-code-scan",
+                  schemaVersion:   2,
+                  generatedAt:     $ts,
+                  repository:      $repo,
+                  branch:          $branch,
+                  githubRunNumber: ($run | tonumber),
+                  githubWorkflow:  $workflow,
+                  commit:          $sha,
+                  wizOutcome:      $wizOutcome,
+                  includesFullCliJson: true,
+                  wizCliFullOutputTopLevelKeys: $fullKeys,
+                  note: $issueNote
+                },
+                wizNormalised: $wiz[0],
+                wiz: $wiz[0],
+                wizCliFullOutput: $raw[0]
+              }' > .wiz-envelope.json
+          else
+            jq -n \
+              --arg ts "${TS}" \
+              --arg repo "${{ github.repository }}" \
+              --arg branch "${{ inputs.base-branch || github.ref_name }}" \
+              --arg run "${{ github.run_number }}" \
+              --arg sha "${{ github.sha }}" \
+              --arg wizOutcome "${{ steps.wiz-normalise.outputs.wiz_result }}" \
+              --arg workflow "${{ github.workflow }}" \
+              --slurpfile wiz wiz-raw.json \
+              '{
+                metadata: {
+                  artifact:       "wiz-code-scan",
+                  schemaVersion:   2,
+                  generatedAt:     $ts,
+                  repository:      $repo,
+                  branch:          $branch,
+                  githubRunNumber: ($run | tonumber),
+                  githubWorkflow:  $workflow,
+                  commit:          $sha,
+                  wizOutcome:      $wizOutcome,
+                  includesFullCliJson: false,
+                  wizCliFullOutputTopLevelKeys: [],
+                  note: "wiz-scan-out.json was not produced (Wiz skipped or CLI wrote no file). Only wizNormalised/wiz are available."
+                },
+                wizNormalised: $wiz[0],
+                wiz: $wiz[0],
+                wizCliFullOutput: null
+              }' > .wiz-envelope.json
+          fi
+
+      - name: Embed Wiz envelope into combined security report
+        if: always() && needs.resolve-deployment-type.outputs.deployment_type != 'html'
+        run: |
+          set -euo pipefail
+          if [ ! -f .wiz-envelope.json ]; then
+            exit 0
+          fi
+          if [ ! -f combined-security-report.json ]; then
+            echo "::warning::combined-security-report.json missing — cannot embed wizIssues (merge step did not run or failed)."
+            rm -f .wiz-envelope.json
+            exit 0
+          fi
+          jq --slurpfile wenv .wiz-envelope.json '. + { wizIssues: $wenv[0] }' combined-security-report.json > combined-security-report.tmp.json
+          mv combined-security-report.tmp.json combined-security-report.json
+          rm -f .wiz-envelope.json
+
+      # ── Upload single combined JSON to SharePoint (always — pass or fail) ───
+      - name: Upload security report to SharePoint (combined only)
+        if: always()
+        env:
+          AZURE_TENANT_ID:     ${{ secrets.AZURE_TENANT_ID_DEV }}
+          AZURE_CLIENT_ID:     ${{ secrets.AZURE_CLIENT_ID_DEV }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET_DEV }}
+          SHAREPOINT_SITE_ID:  ${{ vars.SHAREPOINT_SITE_ID_DEV }}
+          SHAREPOINT_LIST_ID:  ${{ vars.SHAREPOINT_LIST_ID_DEV }}
+          REPORT_FOLDER:       ${{ vars.SHAREPOINT_FOLDER_DEV }}
+          SP_STATUS:           ${{ steps.merge.outputs.overall_status == 'PASSED' && 'Completed' || 'Failed' }}
+          SP_APP_ID:           ${{ inputs.app-id }}
+          SP_DEPLOYMENT_ID:    ${{ inputs.app-id }}
+          SP_DESCRIPTION:      "Security scan run #${{ github.run_number }} on ${{ inputs.base-branch || github.ref_name }} — SonarQube: ${{ steps.sonar-report.outputs.quality_gate || 'N/A' }} | Wiz: ${{ steps.wiz-normalise.outputs.wiz_result || 'N/A' }}"
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-upload.sh
+          if [ -f combined-security-report.json ]; then
+            .github/scripts/sharepoint-upload.sh \
+              combined-security-report.json \
+              "security-scan-run-${{inputs.app-id}}-${{ github.run_number }}.json"
+          fi
+
+      # ── SonarcubeStatus on Deployments list (orchestrator / sonar-scan pattern) ──
+      - name: Update Deployments list — SonarcubeStatus
+        if: always()
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID_DEV  }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID_DEV }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET_DEV }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID_DEV }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID_DEV }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs.deployment-id || inputs.app-id }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-update-deployment.sh
+          SONAR_TOTAL="${{ steps.sonar-report.outputs.total }}"
+          SQ_STATUS="Failed"
+          [ "${SONAR_TOTAL}" = "0" ] && SQ_STATUS="Completed"
+          .github/scripts/sharepoint-update-deployment.sh "SonarcubeStatus=${SQ_STATUS}"
+
+      # ── Specialist profile: GitHub issue + attached Sonar + Wiz reports ────
+      - name: Generate security report files (Specialist)
+        id: security-report-files
+        if: |
+          needs.resolve-deployment-type.outputs.user_profile_type == 'specialist' &&
+          (
+            steps.sonar-report.outputs.total != '0' ||
+            (
+              needs.resolve-deployment-type.outputs.deployment_type != 'html' &&
+              steps.wiz-normalise.outputs.wiz_result != 'PASSED' &&
+              steps.wiz-normalise.outputs.wiz_result != ''
+            )
+          )
+        env:
+          RUN_NUMBER:     ${{ github.run_number }}
+          RUN_ID:         ${{ github.run_id }}
+          SCAN_BRANCH:    ${{ inputs.base-branch || github.ref_name }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          PROJECT_KEY:    ${{ steps.init.outputs.project_key }}
+          SERVER_URL:     ${{ github.server_url }}
+          REPO:           ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.sonar-report.outputs.total }}" != "0" ]; then
+            jq '{projectStatus: .qualityGate}' sonar-raw.json > /tmp/qg.json
+            jq '.issues' sonar-raw.json > /tmp/issues.json
+            python3 .github/scripts/sonar-report.py
+            ISSUES_TABLE=$(jq -r '
+              .issues[:30][] |
+              "| \(.severity) | \(.type) | \(.message | gsub("[|]"; "I") | .[0:120]) | \(.component | split(":")[1] // .component):\(.line // "N/A") |"
+            ' /tmp/issues.json)
+            {
+              echo "issues_table<<SONAR_TABLE_EOF"
+              echo "${ISSUES_TABLE}"
+              echo "SONAR_TABLE_EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ -f combined-security-report.json ]; then
+            if [ ! -f sonar-report.json ]; then
+              jq '.sonarqube' combined-security-report.json > sonar-report.json
+              echo "Extracted sonar-report.json from combined-security-report.json"
+            fi
+            if [ "${{ needs.resolve-deployment-type.outputs.deployment_type }}" != "html" ]; then
+              jq '{
+                generatedAt: .generatedAt,
+                runNumber: .runNumber,
+                branch: .branch,
+                deploymentType: .deploymentType,
+                wiz: .wiz,
+                wizIssues: .wizIssues
+              }' combined-security-report.json > wiz-report.json
+              echo "Extracted wiz-report.json from combined-security-report.json"
+            fi
+          fi
+
+      - name: Upload security report artifacts (Specialist)
+        if: |
+          needs.resolve-deployment-type.outputs.user_profile_type == 'specialist' &&
+          (
+            steps.sonar-report.outputs.total != '0' ||
+            (
+              needs.resolve-deployment-type.outputs.deployment_type != 'html' &&
+              steps.wiz-normalise.outputs.wiz_result != 'PASSED' &&
+              steps.wiz-normalise.outputs.wiz_result != ''
+            )
+          )
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-report-${{ github.run_number }}
+          path: |
+            combined-security-report.json
+            sonar-report.json
+            sonar-report.md
+            sonar-report.html
+            wiz-report.json
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Create GitHub issue with security report (Specialist)
+        id: sonar-issue
+        if: |
+          needs.resolve-deployment-type.outputs.user_profile_type == 'specialist' &&
+          (
+            steps.sonar-report.outputs.total != '0' ||
+            (
+              needs.resolve-deployment-type.outputs.deployment_type != 'html' &&
+              steps.wiz-normalise.outputs.wiz_result != 'PASSED' &&
+              steps.wiz-normalise.outputs.wiz_result != ''
+            )
+          )
+        env:
+          GITHUB_TOKEN:        ${{ secrets.GITHUB_TOKEN }}
+          REPO_OWNER:          ${{ github.repository_owner }}
+          REPO_NAME:           ${{ github.event.repository.name }}
+          TOTAL:               ${{ steps.sonar-report.outputs.total }}
+          BUGS:                ${{ steps.sonar-report.outputs.bugs }}
+          VULNS:               ${{ steps.sonar-report.outputs.vulnerabilities }}
+          SMELLS:              ${{ steps.sonar-report.outputs.code_smells }}
+          HOTSPOTS:            ${{ steps.sonar-report.outputs.hotspots }}
+          QG_STATUS:           ${{ steps.sonar-report.outputs.quality_gate }}
+          WIZ_RESULT:          ${{ steps.wiz-normalise.outputs.wiz_result || 'SKIPPED' }}
+          DEPLOYMENT_TYPE:     ${{ needs.resolve-deployment-type.outputs.deployment_type }}
+          SCAN_BRANCH:         ${{ inputs.base-branch || github.ref_name }}
+          USER_PROFILE_TYPE:   ${{ needs.resolve-deployment-type.outputs.user_profile_type }}
+          APP_ID:              ${{ inputs.app-id }}
+          SHAREPOINT_REPORT:   security-scan-run-${{ inputs.app-id }}-${{ github.run_number }}.json
+          SONAR_URL:           ${{ secrets.SONAR_HOST_URL }}
+          PROJECT_KEY:         ${{ steps.init.outputs.project_key }}
+          RUN_NUMBER:          ${{ github.run_number }}
+          RUN_ID:              ${{ github.run_id }}
+          SERVER_URL:          ${{ github.server_url }}
+          REPOSITORY:          ${{ github.repository }}
+          ISSUES_TABLE:        ${{ steps.security-report-files.outputs.issues_table }}
+        run: node .github/scripts/sonar-abcd-github-issue.cjs
+
+      - name: Log security GitHub issue result (Specialist)
+        if: |
+          always() &&
+          needs.resolve-deployment-type.outputs.user_profile_type == 'specialist' &&
+          (
+            steps.sonar-report.outputs.total != '0' ||
+            (
+              needs.resolve-deployment-type.outputs.deployment_type != 'html' &&
+              steps.wiz-normalise.outputs.wiz_result != 'PASSED' &&
+              steps.wiz-normalise.outputs.wiz_result != ''
+            )
+          )
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.sonar-issue.outcome }}" = "success" ]; then
+            echo "::notice title=Security GitHub Issue::Created issue #${{ steps.sonar-issue.outputs.number }} — ${{ steps.sonar-issue.outputs.url }}"
+            echo "## Security GitHub Issue (Sonar + Wiz)" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Issue | [#${{ steps.sonar-issue.outputs.number }}](${{ steps.sonar-issue.outputs.url }}) |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Gist  | ${{ steps.sonar-issue.outputs.gist_url || 'n/a' }} |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Artifacts | [Download reports](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts) |" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "${{ steps.sonar-issue.outcome }}" = "skipped" ]; then
+            echo "Security GitHub issue step was skipped."
+          else
+            echo "::error title=Security GitHub Issue::Issue creation or report attachment failed — expand the 'Create GitHub issue with security report (Specialist)' step for details."
+            exit 1
+          fi
+
+      - name: Step summary
+        if: always()
+        run: |
+          {
+            echo "## Security Scan"
+            if [ "${{ needs.resolve-deployment-type.outputs.deployment_type }}" = "html" ]; then
+              echo "_Deployment_Type=HTML — SonarQube scan only (Wiz, infra, and Okta skipped)._"
+            fi
+            echo "| Tool | Result | Detail |"
+            echo "|------|--------|--------|"
+            echo "| SonarQube | \`${{ steps.sonar-report.outputs.quality_gate || 'N/A' }}\` | ${{ steps.sonar-report.outputs.total || '0' }} issue(s): ${{ steps.sonar-report.outputs.bugs || '0' }} bug(s), ${{ steps.sonar-report.outputs.vulnerabilities || '0' }} vuln(s), ${{ steps.sonar-report.outputs.code_smells || '0' }} smell(s) |"
+            if [ "${{ needs.resolve-deployment-type.outputs.deployment_type }}" = "html" ]; then
+              echo "| Wiz | \`skipped\` | Not run for HTML deployments |"
+            else
+              echo "| Wiz | \`${{ steps.wiz-normalise.outputs.wiz_result || 'N/A' }}\` | Full Wiz envelope under \`wizIssues\` in \`security-scan-run-${{inputs.app-id}}-${{ github.run_number }}.json\` |"
+            fi
+            echo "| **Overall** | **\`${{ steps.merge.outputs.overall_status || 'N/A' }}\`** | Single combined report uploaded to SharePoint |"
+            if [ "${{ needs.resolve-deployment-type.outputs.user_profile_type }}" = "specialist" ] && [ "${{ steps.sonar-issue.outcome }}" = "success" ]; then
+              echo "| GitHub Issue | [#${{ steps.sonar-issue.outputs.number }}](${{ steps.sonar-issue.outputs.url }}) | Specialist — Sonar + Wiz report attached |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail if security issues detected
+        env:
+          DEPLOYMENT_TYPE: ${{ needs.resolve-deployment-type.outputs.deployment_type }}
+        run: |
+          OVERALL="${{ steps.merge.outputs.overall_status }}"
+          if [ "${OVERALL}" != "PASSED" ]; then
+            if [ "${DEPLOYMENT_TYPE}" = "html" ]; then
+              if [ "${{ needs.resolve-deployment-type.outputs.user_profile_type }}" = "specialist" ] && [ "${{ steps.sonar-issue.outcome }}" = "success" ]; then
+                echo "::error::SonarQube scan FAILED — ${{ steps.sonar-report.outputs.total || '0' }} open issue(s). GitHub issue #${{ steps.sonar-issue.outputs.number }} created with Sonar + Wiz reports attached."
+              else
+                echo "::error::SonarQube scan FAILED — ${{ steps.sonar-report.outputs.total || '0' }} open issue(s). Fix manually and re-upload via the UI; a feature branch will be created on re-upload."
+              fi
+            else
+              if [ "${{ needs.resolve-deployment-type.outputs.user_profile_type }}" = "specialist" ] && [ "${{ steps.sonar-issue.outcome }}" = "success" ]; then
+                echo "::error::Security scan FAILED — SonarQube: ${{ steps.sonar-report.outputs.total || '0' }} open issue(s). GitHub issue #${{ steps.sonar-issue.outputs.number }} created with Sonar + Wiz reports attached. Wiz: ${{ steps.wiz-normalise.outputs.wiz_result }}."
+              else
+                echo "::error::Security scan FAILED — SonarQube: ${{ steps.sonar-report.outputs.total || '0' }} open issue(s) (gate: ${{ steps.sonar-report.outputs.quality_gate }}), Wiz: ${{ steps.wiz-normalise.outputs.wiz_result }}. Combined report \`security-scan-run-${{inputs.app-id}}-${{ github.run_number }}.json\` (includes \`wizIssues\`) was uploaded to SharePoint."
+              fi
+            fi
+            exit 1
+          fi
+          echo "Security scan PASSED — proceeding."
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # HTML — Sonar passed: merge scanned branch into dev when not already on dev
+  # ────────────────────────────────────────────────────────────────────────────
+  html-merge-to-dev:
+    name: "HTML · Merge to dev"
+    needs: [security-scan, resolve-deployment-type]
+    if: ${{ needs.resolve-deployment-type.outputs.deployment_type == 'html' && needs.security-scan.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      SOURCE_BRANCH: ${{ inputs.base-branch || github.ref_name }}
+      TARGET_BRANCH: dev
+    steps:
+      - name: Skip when already on dev
+        id: skip
+        run: |
+          if [ "${SOURCE_BRANCH}" = "${TARGET_BRANCH}" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Already on ${TARGET_BRANCH} — no merge needed."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "Will merge ${SOURCE_BRANCH} → ${TARGET_BRANCH}."
+          fi
+
+      - name: Checkout repository
+        if: steps.skip.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Merge into dev and push
+        if: steps.skip.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch origin "${SOURCE_BRANCH}" "${TARGET_BRANCH}"
+          git checkout "${TARGET_BRANCH}"
+          git merge "origin/${SOURCE_BRANCH}" --no-edit \
+            -m "merge(html): Sonar passed on ${SOURCE_BRANCH} → dev (run #${{ github.run_number }})"
+          git push origin "${TARGET_BRANCH}"
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Job 2 — Deployment strategy + Copilot (same pattern as orchestrator strategy leg)
+  #
+  # Gate: security-scan must succeed.
+  # Runs aws-deployment-startergy: stack detect → Copilot issue → assign → merge PR.
+  # If Copilot fails (no merged PR), Claude CLI fallback runs when ANTHROPIC_API_KEY is set.
+  # Outputs are forwarded to infra-provision-dev (workflow_call).
+  # ────────────────────────────────────────────────────────────────────────────
+  stack-analysis:
+    name: "2 · Deployment Strategy + Copilot"
+    needs: [security-scan, resolve-deployment-type]
+    if: ${{ needs.security-scan.result == 'success' && needs.resolve-deployment-type.outputs.deployment_type == 'okta' }}
+    uses: ./.github/workflows/aws-deployment-startergy.yml
+    with:
+      skip-copilot-issue: false
+      base-branch:        ${{ inputs.base-branch || github.ref_name }}
+      # Empty = detect-stack reads port/health from repo only; workflow default used as last resort.
+      port:               ''
+      health-check-path:  ''
+    secrets: inherit
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # SharePoint — strategy / Copilot stage (BuildCheckStatus)
+  # ────────────────────────────────────────────────────────────────────────────
+  sharepoint-strategy-status:
+    name: "SharePoint — strategy status"
+    needs: [stack-analysis, resolve-deployment-type]
+    if: always() && needs.resolve-deployment-type.outputs.deployment_type == 'okta'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (for scripts)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Update Deployments list — BuildCheckStatus
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID_DEV }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID_DEV }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET_DEV }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID_DEV }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID_DEV }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs.deployment-id || inputs.app-id }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-update-deployment.sh
+          BC_STATUS="Failed"
+          [ "${{ needs.stack-analysis.result }}" = "success" ] && BC_STATUS="Success"
+          .github/scripts/sharepoint-update-deployment.sh "BuildCheckStatus=${BC_STATUS}"
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Job 3 — Provision AWS infra + deploy
+  #
+  # workflow_call (not gh workflow run): gh dispatch requires infra-provision.yml
+  # on the repo default branch; this repo keeps workflows on dev while main is
+  # still the GitHub default. deploy-cd checks out base-branch tip (post-Copilot merge).
+  # ────────────────────────────────────────────────────────────────────────────
+  infra-provision:
+    name: "3 · Provision Infra + Deploy"
+    needs: [stack-analysis, sharepoint-strategy-status, resolve-deployment-type]
+    if: ${{ needs.stack-analysis.result == 'success' && needs.resolve-deployment-type.outputs.deployment_type == 'okta' }}
+    # Reusable workflow inherits caller job permissions (needs id-token for AWS OIDC in Terraform).
+    permissions:
+      contents: read
+      id-token: write
+      deployments: write
+      actions: read
+    uses: ./.github/workflows/infra-provision-dev.yml
+    with:
+      app-type: ${{ needs.stack-analysis.outputs.project_type }}
+      has-frontend: ${{ needs.stack-analysis.outputs.has_frontend }}
+      has-backend: ${{ needs.stack-analysis.outputs.has_backend }}
+      backend-required: ${{ needs.stack-analysis.outputs.backend_required }}
+      port: ${{ needs.stack-analysis.outputs.port }}
+      health-check-path: ${{ needs.stack-analysis.outputs.health_check_path }}
+      secrets-manager-required: ${{ needs.stack-analysis.outputs.secrets_manager_required }}
+      container-secret-keys: ${{ needs.stack-analysis.outputs.container_secret_keys }}
+      deployment-id: ${{ inputs.deployment-id || inputs.app-id }}
+      isDev: ${{ inputs.isDev }}
+      isProd: ${{ inputs.isProd }}
+      base-branch: ${{ inputs.base-branch || github.ref_name }}
+    secrets: inherit
+
+  # ── Deployment Status on Deployments list (deploy-cd-dev pattern) ───────────────
+  sharepoint-deploy-status:
+    name: "SharePoint — deployment status"
+    needs: [infra-provision, resolve-deployment-type]
+    if: always() && needs.resolve-deployment-type.outputs.deployment_type == 'okta'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (for scripts)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Update Deployments list — deployment Status
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID_DEV  }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID_DEV }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET_DEV }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID_DEV }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID_DEV }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs.deployment-id || inputs.app-id }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-update-deployment.sh
+          DEPLOY_STATUS="Failed"
+          [ "${{ needs.infra-provision.result }}" = "success" ] && DEPLOY_STATUS="Success"
+          IS_DEV_FLAG="No"
+          IS_PROD_FLAG="No"
+          [ "${{ inputs.isDev }}" = "true" ] && IS_DEV_FLAG="Yes"
+          [ "${{ inputs.isProd }}" = "true" ] && IS_PROD_FLAG="Yes"
+          .github/scripts/sharepoint-update-deployment.sh \
+            "Status=${DEPLOY_STATUS}" \
+            "isDev=${IS_DEV_FLAG}" \
+            "isProd=${IS_PROD_FLAG}" \
+            "LastRun=$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Job 4 — Okta proxy provision + add-members (per environment)
+  #
+  # Infra handoff includes *_dev and *_prod URLs. Run Okta once per selected flag (isDev / isProd).
+  # infra-run-id: workflow output run_id, or SharePoint InfraRunId when input is empty.
+  #
+  # Per-env Okta gates (OktaSuccessDev/Prod). Prod waits for dev when both selected.
+  # Okta may run when deploy for that env succeeded even if the other env failed.
+  # ────────────────────────────────────────────────────────────────────────────
+  okta-proxy-dev:
+    name: "4a · Okta Proxy (dev)"
+    needs: [infra-provision, resolve-deployment-type]
+    if: |
+      always() &&
+      !cancelled() &&
+      needs.resolve-deployment-type.outputs.deployment_type == 'okta' &&
+      needs.infra-provision.outputs.skip_okta_dev != 'true' &&
+      inputs.isDev == true &&
+      (inputs.deployment-id != '' || inputs.app-id != '') &&
+      needs.infra-provision.outputs.deploy_dev_succeeded == 'true'
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/okta-proxy-dev-setup.yml
+    with:
+      deployment-id: ${{ inputs.deployment-id || inputs.app-id }}
+      app-id:          ${{ inputs.app-id }}
+      environment:     dev
+      infra-run-id:    ${{ needs.infra-provision.outputs.infra_run_id_dev || needs.infra-provision.outputs.run_id }}
+    secrets: inherit
+
+  okta-proxy-prod:
+    name: "4b · Okta Proxy (prod)"
+    needs: [infra-provision, okta-proxy-dev, resolve-deployment-type]
+    if: |
+      always() &&
+      !cancelled() &&
+      needs.resolve-deployment-type.outputs.deployment_type == 'okta' &&
+      needs.infra-provision.outputs.skip_okta_prod != 'true' &&
+      inputs.isProd == true &&
+      (inputs.deployment-id != '' || inputs.app-id != '') &&
+      needs.infra-provision.outputs.deploy_prod_succeeded == 'true' &&
+      (
+        inputs.isDev != true ||
+        needs.okta-proxy-dev.result == 'success' ||
+        needs.okta-proxy-dev.result == 'skipped'
+      )
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/okta-proxy-dev-setup.yml
+    with:
+      deployment-id: ${{ inputs.deployment-id || inputs.app-id }}
+      app-id:          ${{ inputs.app-id }}
+      environment:     prod
+      infra-run-id:    ${{ needs.infra-provision.outputs.infra_run_id_prod || needs.infra-provision.outputs.run_id }}
+    secrets: inherit
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Job 5 — Pipeline summary (always runs)
+  #
+  # Writes a result table to the GitHub step summary and patches the
+  # SharePoint Deployments list row with Status / HasFailure / LastRun.
+  # ────────────────────────────────────────────────────────────────────────────
+  pipeline-summary:
+    name: "Pipeline Summary"
+    needs: [resolve-deployment-type, security-scan, html-merge-to-dev, stack-analysis, sharepoint-strategy-status, infra-provision, sharepoint-deploy-status, okta-proxy-dev, okta-proxy-prod]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout (for scripts)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Write pipeline summary
+        id: summary
+        env:
+          DEPLOYMENT_TYPE: ${{ needs.resolve-deployment-type.outputs.deployment_type }}
+        run: |
+          result_icon() {
+            case "$1" in
+              success)   echo "✅" ;;
+              skipped)   echo "⏭️" ;;
+              failure)   echo "❌" ;;
+              cancelled) echo "🚫" ;;
+              *)         echo "⚪" ;;
+            esac
+          }
+
+          OVERALL="Completed"
+          HAS_FAILURE="No"
+          if [ "${DEPLOYMENT_TYPE}" = "html" ]; then
+            for R in \
+              "${{ needs.security-scan.result }}" \
+              "${{ needs.html-merge-to-dev.result }}"; do
+              if [ "${R}" = "failure" ] || [ "${R}" = "cancelled" ]; then
+                OVERALL="Failed"; HAS_FAILURE="Yes"; break
+              fi
+            done
+          else
+            for R in \
+              "${{ needs.security-scan.result }}" \
+              "${{ needs.stack-analysis.result }}" \
+              "${{ needs.infra-provision.result }}" \
+              "${{ needs.okta-proxy-dev.result }}" \
+              "${{ needs.okta-proxy-prod.result }}"; do
+              if [ "${R}" = "failure" ] || [ "${R}" = "cancelled" ]; then
+                OVERALL="Failed"; HAS_FAILURE="Yes"; break
+              fi
+            done
+          fi
+
+          LAST_RUN=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          SONAR_TOTAL="${{ needs.security-scan.outputs.sonar_total_issues || '0' }}"
+          SONAR_SP_STATUS="Failed"
+          [ "${SONAR_TOTAL}" = "0" ] && SONAR_SP_STATUS="Completed"
+          BUILD_SP_STATUS="Skipped"
+          if [ "${DEPLOYMENT_TYPE}" = "okta" ]; then
+            BUILD_SP_STATUS="Failed"
+            [ "${{ needs.stack-analysis.result }}" = "success" ] && BUILD_SP_STATUS="Success"
+          fi
+          echo "overall_status=${OVERALL}"       >> "$GITHUB_OUTPUT"
+          echo "has_failure=${HAS_FAILURE}"      >> "$GITHUB_OUTPUT"
+          echo "last_run=${LAST_RUN}"            >> "$GITHUB_OUTPUT"
+          echo "sonarcube_status=${SONAR_SP_STATUS}" >> "$GITHUB_OUTPUT"
+          echo "buildcheck_status=${BUILD_SP_STATUS}" >> "$GITHUB_OUTPUT"
+          echo "deployment_type=${DEPLOYMENT_TYPE}" >> "$GITHUB_OUTPUT"
+          HTML_BRANCH="${{ inputs.base-branch || github.ref_name }}"
+          if [ "${DEPLOYMENT_TYPE}" = "html" ] && [ "${{ needs.security-scan.result }}" = "success" ]; then
+            HTML_BRANCH="dev"
+          fi
+          echo "html_branch=${HTML_BRANCH}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## ABCD Deploy Pipeline — Run #${{ github.run_number }}"
+            echo ""
+            echo "| Deployment_Type | \`${DEPLOYMENT_TYPE}\` |"
+            echo ""
+            if [ "${DEPLOYMENT_TYPE}" = "html" ]; then
+              echo "| Step | Job | Result |"
+              echo "|------|-----|--------|"
+              echo "| 1 | SonarQube Scan | $(result_icon '${{ needs.security-scan.result }}') \`${{ needs.security-scan.result }}\` |"
+              echo "| 2 | Merge to dev | $(result_icon '${{ needs.html-merge-to-dev.result }}') \`${{ needs.html-merge-to-dev.result }}\` |"
+            else
+              echo "| Step | Job | Result |"
+              echo "|------|-----|--------|"
+              echo "| 1 | Security Scan (SonarQube + Wiz) | $(result_icon '${{ needs.security-scan.result }}') \`${{ needs.security-scan.result }}\` |"
+              echo "| 2 | Deployment Strategy + Copilot | $(result_icon '${{ needs.stack-analysis.result }}') \`${{ needs.stack-analysis.result }}\` |"
+              echo "| 3 | Infra + Deploy                  | $(result_icon '${{ needs.infra-provision.result }}') \`${{ needs.infra-provision.result }}\` |"
+              echo "| 4a | Okta Proxy (dev)               | $(result_icon '${{ needs.okta-proxy-dev.result }}') \`${{ needs.okta-proxy-dev.result }}\` |"
+              echo "| 4b | Okta Proxy (prod)              | $(result_icon '${{ needs.okta-proxy-prod.result }}') \`${{ needs.okta-proxy-prod.result }}\` |"
+            fi
+            echo ""
+            echo "### Run Details"
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Branch | \`${{ steps.summary.outputs.html_branch }}\` |"
+            echo "| Environment | \`${{ inputs.environment }}\` |"
+            if [ "${DEPLOYMENT_TYPE}" = "okta" ]; then
+              echo "| Deploy dev | \`${{ inputs.isDev }}\` |"
+              echo "| Deploy prod | \`${{ inputs.isProd }}\` |"
+              echo "| Infra skip dev | \`${{ needs.infra-provision.outputs.skip_infra_dev }}\` |"
+              echo "| Infra skip prod | \`${{ needs.infra-provision.outputs.skip_infra_prod }}\` |"
+              echo "| Okta skip dev | \`${{ needs.infra-provision.outputs.skip_okta_dev }}\` |"
+              echo "| Okta skip prod | \`${{ needs.infra-provision.outputs.skip_okta_prod }}\` |"
+              echo "| InfraRunIdDev | \`${{ needs.infra-provision.outputs.infra_run_id_dev || 'N/A' }}\` |"
+              echo "| InfraRunIdProd | \`${{ needs.infra-provision.outputs.infra_run_id_prod || 'N/A' }}\` |"
+            fi
+            echo "| SonarQube Gate | \`${{ needs.security-scan.outputs.sonar_quality_gate || 'N/A' }}\` |"
+            echo "| Sonar Issues | \`${{ needs.security-scan.outputs.sonar_total_issues || '0' }}\` |"
+            echo "| Wiz Result | \`${{ needs.security-scan.outputs.wiz_result || 'N/A' }}\` |"
+            echo "| Security report | \`security-scan-run-${{inputs.app-id}}-${{ github.run_number }}.json\` |"
+            echo "| SonarcubeStatus | \`${{ steps.summary.outputs.sonarcube_status }}\` |"
+            echo "| BuildCheckStatus | \`${{ steps.summary.outputs.buildcheck_status }}\` |"
+            echo "| **Overall** | **${OVERALL}** |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Update SharePoint Deployments list — pipeline outcome
+        if: always() && steps.summary.outputs.deployment_type == 'okta'
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID_DEV }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID_DEV }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET_DEV }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID_DEV }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID_DEV }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs.deployment-id || inputs.app-id }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-update-deployment.sh
+          .github/scripts/sharepoint-update-deployment.sh \
+            "Status=${{ steps.summary.outputs.overall_status }}" \
+            "SonarcubeStatus=${{ steps.summary.outputs.sonarcube_status }}" \
+            "BuildCheckStatus=${{ steps.summary.outputs.buildcheck_status }}" \
+            "HasFailure=${{ steps.summary.outputs.has_failure }}" \
+            "LastRun=${{ steps.summary.outputs.last_run }}" \
+            "GithubBranchName=${{ inputs.base-branch || github.ref_name }}"
+
+      - name: Update SharePoint Deployments list — HTML outcome
+        if: always() && steps.summary.outputs.deployment_type == 'html'
+        env:
+          AZURE_TENANT_ID:                 ${{ secrets.AZURE_TENANT_ID_DEV }}
+          AZURE_CLIENT_ID:                 ${{ secrets.AZURE_CLIENT_ID_DEV }}
+          AZURE_CLIENT_SECRET:             ${{ secrets.AZURE_CLIENT_SECRET_DEV }}
+          SHAREPOINT_SITE_ID:              ${{ vars.SHAREPOINT_SITE_ID_DEV }}
+          SHAREPOINT_DEPLOYMENTS_LIST_ID:  ${{ vars.SHAREPOINT_DEPLOYMENTS_LIST_ID_DEV }}
+          SP_DEPLOYMENT_ITEM_ID:           ${{ inputs.deployment-id || inputs.app-id }}
+        run: |
+          set -euo pipefail
+          chmod +x .github/scripts/sharepoint-update-deployment.sh
+          .github/scripts/sharepoint-update-deployment.sh \
+            "Status=${{ steps.summary.outputs.overall_status }}" \
+            "SonarcubeStatus=${{ steps.summary.outputs.sonarcube_status }}" \
+            "HasFailure=${{ steps.summary.outputs.has_failure }}" \
+            "LastRun=${{ steps.summary.outputs.last_run }}" \
+            "GithubBranchName=${{ steps.summary.outputs.html_branch }}"

@@ -1,0 +1,353 @@
+name: "Health Check — Verify /health Endpoints"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Probes GET /health (and /healthz, /ping, /ready) on one or more server URLs.
+# Creates a GitHub issue assigned to Copilot if any server is missing or
+# returning an unhealthy response.
+#
+# Runs on a schedule OR manually via workflow_dispatch.
+# ──────────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_call:
+    inputs:
+      server-urls:
+        required: false       # orchestrator may omit when no servers are configured
+        type: string
+        default: ""
+      paths:
+        required: false
+        type: string
+        default: "/health,/healthz,/ping,/ready"
+      timeout:
+        required: false
+        type: string
+        default: "10"
+
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  health-check:
+    name: "Probe Health Endpoints"
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── Probe each server ────────────────────────────────────────────────────
+      - name: Probe health endpoints
+        id: probe
+        env:
+          SERVER_URLS: ${{ inputs.server-urls }}
+          PATHS:       ${{ inputs.paths || '/health,/healthz,/ping,/ready' }}
+          TIMEOUT:     ${{ inputs.timeout || '10' }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$SERVER_URLS" ]; then
+            echo "No server-urls provided — skipping probe."
+            echo "all_pass=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          IFS=',' read -ra SERVERS <<< "$SERVER_URLS"
+          IFS=',' read -ra HEALTH_PATHS <<< "$PATHS"
+
+          HEALTHY=""
+          UNHEALTHY=""
+          MISSING=""
+
+          for RAW_SERVER in "${SERVERS[@]}"; do
+            SERVER=$(echo "$RAW_SERVER" | xargs | sed 's|/$||')
+            [ -z "$SERVER" ] && continue
+
+            echo "──────────────────────────────────────"
+            echo "Server: $SERVER"
+
+            FOUND=false
+            for PATH in "${HEALTH_PATHS[@]}"; do
+              PATH=$(echo "$PATH" | xargs)
+              URL="${SERVER}${PATH}"
+
+              HTTP_STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+                --max-time "${TIMEOUT}" \
+                -H "Accept: application/json" \
+                "${URL}" 2>/dev/null || echo "000")
+
+              echo "  GET ${URL} → HTTP ${HTTP_STATUS}"
+
+              if [[ "$HTTP_STATUS" =~ ^2 ]]; then
+                echo "  ✅ Healthy"
+                HEALTHY="${HEALTHY}\n| ✅ | \`${SERVER}\` | \`${PATH}\` | HTTP ${HTTP_STATUS} |"
+                FOUND=true
+                break
+              elif [ "$HTTP_STATUS" = "000" ]; then
+                echo "  ⚠️  Unreachable / timeout"
+              fi
+            done
+
+            if [ "$FOUND" = "false" ]; then
+              # Try one more time to see the actual status for the canonical /health path
+              FINAL_STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+                --max-time "${TIMEOUT}" \
+                "${SERVER}/health" 2>/dev/null || echo "000")
+
+              if [ "$FINAL_STATUS" = "000" ]; then
+                echo "  ❌ Unreachable — server may be down or health endpoint missing"
+                MISSING="${MISSING}\n| ❌ | \`${SERVER}\` | \`/health\` | Unreachable / timeout |"
+              else
+                echo "  ❌ No healthy response (last status: HTTP ${FINAL_STATUS})"
+                UNHEALTHY="${UNHEALTHY}\n| ⚠️ | \`${SERVER}\` | \`/health\` | HTTP ${FINAL_STATUS} — unexpected status |"
+              fi
+            fi
+          done
+
+          # Determine overall result
+          ALL_PASS="true"
+          [ -n "$UNHEALTHY" ] && ALL_PASS="false"
+          [ -n "$MISSING"   ] && ALL_PASS="false"
+
+          {
+            echo "healthy<<H_EOF"
+            printf "%b\n" "$HEALTHY"
+            echo "H_EOF"
+
+            echo "unhealthy<<U_EOF"
+            printf "%b\n" "$UNHEALTHY"
+            echo "U_EOF"
+
+            echo "missing<<M_EOF"
+            printf "%b\n" "$MISSING"
+            echo "M_EOF"
+
+            echo "all_pass=${ALL_PASS}"
+          } >> "$GITHUB_OUTPUT"
+
+      # ── Skip if all servers are healthy ────────────────────────────────────
+      - name: All healthy
+        if: steps.probe.outputs.all_pass == 'true'
+        run: |
+          echo "✅ All servers returned a healthy response."
+          {
+            echo "## ✅ Health Check Passed"
+            echo "All probed servers returned a 2xx response on a health endpoint."
+            echo ""
+            echo "| Status | Server | Path | Response |"
+            echo "|--------|--------|------|----------|"
+            printf "%b\n" "${{ steps.probe.outputs.healthy }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ── Check for existing open health-check issue ──────────────────────────
+      - name: Check for existing open health-check issue
+        id: existing
+        if: steps.probe.outputs.all_pass != 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner:    context.repo.owner,
+              repo:     context.repo.repo,
+              labels:   'health-check',
+              state:    'open',
+              per_page: 5,
+            });
+
+            if (issues.length > 0) {
+              core.setOutput('exists',       'true');
+              core.setOutput('issue_number', String(issues[0].number));
+              core.setOutput('issue_url',    issues[0].html_url);
+              console.log(`Existing open issue: #${issues[0].number}`);
+            } else {
+              core.setOutput('exists', 'false');
+            }
+
+      # ── Create issue and assign to Copilot ─────────────────────────────────
+      - name: Create health-check issue
+        id: issue
+        if: steps.probe.outputs.all_pass != 'true' && steps.existing.outputs.exists != 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const healthy   = `${{ steps.probe.outputs.healthy }}`.trim();
+            const unhealthy = `${{ steps.probe.outputs.unhealthy }}`.trim();
+            const missing   = `${{ steps.probe.outputs.missing }}`.trim();
+            const runUrl    = `${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}`;
+
+            const body = [
+              `## ❌ Health Endpoint Check Failed`,
+              ``,
+              `> Workflow run [#${{ github.run_number }}](${runUrl})`,
+              ``,
+              `| Status | Server | Path | Response |`,
+              `|--------|--------|------|----------|`,
+              ...(healthy   ? [healthy]   : []),
+              ...(unhealthy ? [unhealthy] : []),
+              ...(missing   ? [missing]   : []),
+              ``,
+              `---`,
+              ``,
+              `## 🤖 Copilot — Add \`GET /health\` to Affected Servers`,
+              ``,
+              `Every service MUST expose a health endpoint. Implement it as follows:`,
+              ``,
+              `### Requirements`,
+              `- **Route:** \`GET /health\`  (also consider \`/healthz\`, \`/ready\`)`,
+              `- **Auth:** None — the endpoint must be publicly accessible without a token`,
+              `- **Response:** \`200 OK\` with \`Content-Type: application/json\``,
+              `- **Register BEFORE** any global authentication middleware`,
+              ``,
+              `### Minimum response body`,
+              `\`\`\`json`,
+              `{`,
+              `  "status": "ok",`,
+              `  "timestamp": "2024-01-01T00:00:00Z"`,
+              `}`,
+              `\`\`\``,
+              ``,
+              `### Extended response (optional but recommended)`,
+              `\`\`\`json`,
+              `{`,
+              `  "status": "ok",`,
+              `  "service": "api",`,
+              `  "version": "1.0.0",`,
+              `  "timestamp": "2024-01-01T00:00:00Z",`,
+              `  "checks": {`,
+              `    "database": "ok",`,
+              `    "cache":    "ok"`,
+              `  }`,
+              `}`,
+              `\`\`\``,
+              ``,
+              `### Framework examples`,
+              ``,
+              `**Node.js / Express**`,
+              `\`\`\`js`,
+              `// Register before auth middleware`,
+              `app.get('/health', (req, res) => {`,
+              `  res.json({ status: 'ok', timestamp: new Date().toISOString() });`,
+              `});`,
+              ``,
+              `app.use(authenticate); // auth middleware AFTER /health`,
+              `\`\`\``,
+              ``,
+              `**Go / Gin**`,
+              `\`\`\`go`,
+              `// router/router.go — public group, no auth middleware`,
+              `r.GET("/health", func(c *gin.Context) {`,
+              `    c.JSON(200, gin.H{"status": "ok", "timestamp": time.Now().UTC().Format(time.RFC3339)})`,
+              `})`,
+              `\`\`\``,
+              ``,
+              `**Python / FastAPI**`,
+              `\`\`\`python`,
+              `@app.get("/health")`,
+              `async def health():`,
+              `    return {"status": "ok", "timestamp": datetime.utcnow().isoformat() + "Z"}`,
+              `\`\`\``,
+              ``,
+              `**Python / Django**`,
+              `\`\`\`python`,
+              `# urls.py — place before any auth-required patterns`,
+              `from django.http import JsonResponse`,
+              `from datetime import datetime`,
+              ``,
+              `def health(request):`,
+              `    return JsonResponse({"status": "ok", "timestamp": datetime.utcnow().isoformat() + "Z"})`,
+              ``,
+              `urlpatterns = [`,
+              `    path("health", health),   # public`,
+              `    # ... protected routes below`,
+              `]`,
+              `\`\`\``,
+              ``,
+              `**Java / Spring Boot**`,
+              `\`\`\`java`,
+              `// Spring Boot Actuator — add to pom.xml/build.gradle and expose:`,
+              `management.endpoints.web.exposure.include=health`,
+              `management.endpoint.health.show-details=never`,
+              ``,
+              `// Or a custom controller`,
+              `@RestController`,
+              `public class HealthController {`,
+              `    @GetMapping("/health")`,
+              `    public Map<String, String> health() {`,
+              `        return Map.of("status", "ok", "timestamp", Instant.now().toString());`,
+              `    }`,
+              `}`,
+              `\`\`\``,
+              ``,
+              `### Tests to add`,
+              `- [ ] \`GET /health\` returns \`200 OK\` without any \`Authorization\` header`,
+              `- [ ] Response body contains \`"status": "ok"\``,
+              `- [ ] Response \`Content-Type\` is \`application/json\``,
+              `- [ ] Endpoint is reachable after auth middleware is applied globally`,
+            ].join('\n');
+
+            const { data: issue } = await github.rest.issues.create({
+              owner:     context.repo.owner,
+              repo:      context.repo.repo,
+              title:     `[Ops] Health endpoint missing or unhealthy`,
+              body,
+              labels:    ['health-check', 'automated'],
+              assignees: ['copilot'],
+            });
+
+            core.setOutput('number', String(issue.number));
+            core.setOutput('url',    issue.html_url);
+            console.log(`Issue created: ${issue.html_url}`);
+
+      # ── Comment on existing issue if already open ────────────────────────────
+      - name: Comment on existing issue (re-check results)
+        if: steps.probe.outputs.all_pass != 'true' && steps.existing.outputs.exists == 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const issueNumber = parseInt('${{ steps.existing.outputs.issue_number }}', 10);
+            const unhealthy   = `${{ steps.probe.outputs.unhealthy }}`.trim();
+            const missing     = `${{ steps.probe.outputs.missing }}`.trim();
+            const runUrl      = `${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}`;
+
+            await github.rest.issues.createComment({
+              owner:        context.repo.owner,
+              repo:         context.repo.repo,
+              issue_number: issueNumber,
+              body: [
+                `## 🔄 Re-check — Run [#${{ github.run_number }}](${runUrl})`,
+                ``,
+                `Health endpoints are **still missing or unhealthy**:`,
+                ``,
+                `| Status | Server | Path | Response |`,
+                `|--------|--------|------|----------|`,
+                ...(unhealthy ? [unhealthy] : []),
+                ...(missing   ? [missing]   : []),
+              ].join('\n'),
+            });
+
+      # ── Job summary ─────────────────────────────────────────────────────────
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Health Check Summary"
+            echo ""
+            echo "| Status | Server | Path | Response |"
+            echo "|--------|--------|------|----------|"
+            printf "%b\n" "${{ steps.probe.outputs.healthy || '_none_' }}"
+            printf "%b\n" "${{ steps.probe.outputs.unhealthy || '' }}"
+            printf "%b\n" "${{ steps.probe.outputs.missing || '' }}"
+            echo ""
+            if [ "${{ steps.probe.outputs.all_pass }}" = "true" ]; then
+              echo "**Result: ✅ All servers healthy**"
+            else
+              echo "**Result: ❌ One or more servers missing a health endpoint**"
+              if [ -n "${{ steps.issue.outputs.number }}" ]; then
+                echo "Issue: [#${{ steps.issue.outputs.number }}](${{ steps.issue.outputs.url }}) created and assigned to Copilot"
+              elif [ "${{ steps.existing.outputs.exists }}" = "true" ]; then
+                echo "Issue: [#${{ steps.existing.outputs.issue_number }}](${{ steps.existing.outputs.issue_url }}) already open — comment added"
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
